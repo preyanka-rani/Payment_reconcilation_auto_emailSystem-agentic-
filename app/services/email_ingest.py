@@ -52,39 +52,11 @@ class EmailIngestService:
         try:
             mailbox = self.connect()
             emails = []
-
-            # Get unread emails
-            msg_ids = mailbox.search(A(unseen=True))[:limit]
-
-            for msg_id in msg_ids:
-                msg = mailbox.fetch(msg_id)[0]
-
-                email_data = {
-                    "msg_id": msg_id,
-                    "from": msg.from_,
-                    "to": msg.to,
-                    "subject": msg.subject,
-                    "date": msg.date,
-                    "body": msg.text or msg.html,
-                    "attachments": [],
-                }
-
-                # Handle attachments
-                if msg.attachments:
-                    for attachment in msg.attachments:
-                        attachment_path = self._save_attachment(
-                            attachment.filename, attachment.payload
-                        )
-                        email_data["attachments"].append(
-                            {
-                                "filename": attachment.filename,
-                                "path": attachment_path,
-                                "size": len(attachment.payload),
-                            }
-                        )
-
+            # imap-tools MailBox does not provide search(); fetch with criteria.
+            for msg in mailbox.fetch(A(seen=False), limit=limit, mark_seen=False):
+                email_data = self._message_to_dict(msg)
                 emails.append(email_data)
-                logger.info(f"Fetched email: {msg.subject} from {msg.from_}")
+                logger.info(f"Fetched unread email: {msg.subject} from {msg.from_}")
 
             mailbox.logout()
             return emails
@@ -110,36 +82,12 @@ class EmailIngestService:
             # Calculate date
             since_date = datetime.now() - timedelta(hours=hours)
 
-            # Get emails since date
-            msg_ids = mailbox.search(A(date_gte=since_date))
-
-            for msg_id in msg_ids:
-                msg = mailbox.fetch(msg_id)[0]
-
-                email_data = {
-                    "msg_id": msg_id,
-                    "from": msg.from_,
-                    "to": msg.to,
-                    "subject": msg.subject,
-                    "date": msg.date,
-                    "body": msg.text or msg.html,
-                    "attachments": [],
-                }
-
-                # Handle attachments
-                if msg.attachments:
-                    for attachment in msg.attachments:
-                        attachment_path = self._save_attachment(
-                            attachment.filename, attachment.payload
-                        )
-                        email_data["attachments"].append(
-                            {
-                                "filename": attachment.filename,
-                                "path": attachment_path,
-                                "size": len(attachment.payload),
-                            }
-                        )
-
+            # Fetch messages from date range.
+            for msg in mailbox.fetch(
+                A(date_gte=since_date.date()),
+                mark_seen=False,
+            ):
+                email_data = self._message_to_dict(msg)
                 emails.append(email_data)
 
             mailbox.logout()
@@ -177,6 +125,33 @@ class EmailIngestService:
         except Exception as e:
             logger.error(f"Error saving attachment: {e}")
             return ""
+
+    def _message_to_dict(self, msg) -> Dict:
+        """Convert imap-tools message object to API dict format."""
+        email_data = {
+            "msg_id": str(msg.uid),
+            "from": msg.from_,
+            "to": msg.to,
+            "subject": msg.subject,
+            "date": msg.date,
+            "body": msg.html or msg.text,
+            "attachments": [],
+        }
+
+        if msg.attachments:
+            for attachment in msg.attachments:
+                attachment_path = self._save_attachment(
+                    attachment.filename, attachment.payload
+                )
+                email_data["attachments"].append(
+                    {
+                        "filename": attachment.filename,
+                        "path": attachment_path,
+                        "size": len(attachment.payload),
+                    }
+                )
+
+        return email_data
 
     def mark_as_read(self, msg_id):
         """

@@ -124,3 +124,23 @@ class UnreadComplaintFetchResponse(BaseModel):
     message: str
     total_transactions_found: int
     data: List[ComplaintEmailResponse] = []
+
+
+class ReconcileTransactionRequest(BaseModel):
+    """Input for step-2 reconciliation endpoint."""
+
+    ticket_id: Optional[str] = None
+    transaction_id: Optional[str] = None
+    mutation_invoice_no: str
+    amount: Optional[float] = None
+    gateway: Optional[str] = None
+
+
+class ReconcileTransactionResponse(BaseModel):
+    """Output for step-2 reconciliation endpoint."""
+
+    transaction_id: Optional[str] = None
+    mutation_invoice_no: str
+    status: str
+    reconciliation_source: str
+    message: str

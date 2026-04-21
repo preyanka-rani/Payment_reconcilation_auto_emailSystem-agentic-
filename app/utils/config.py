@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     DB_USER: str = "root"
     DB_PASSWORD: str = ""
     DB_NAME: str = "payment_reconciliation"
+    PG_SERVICE_DB_NAME: str = "pg_service"
+    DIVISIONAL_DB_NAME: str = "mutation_sylhet"
     DB_SQLITE_PATH: str = "payment_reconciliation.db"
 
     # Groq API

@@ -5,9 +5,11 @@ FastAPI routes for email processing
 import html
 import logging
 import re
+import sqlite3
 from datetime import datetime
 from typing import Dict, List
 
+import mysql.connector
 from fastapi import APIRouter, HTTPException, Depends, Query
 from app.api.schemas import (
     ComplaintEmailResponse,
@@ -19,6 +21,8 @@ from app.api.schemas import (
     StatisticsResponse,
     HealthCheckResponse,
     UnreadComplaintFetchResponse,
+    ReconcileTransactionRequest,
+    ReconcileTransactionResponse,
 )
 from app.workflows.orchestration import run_workflow_sync
 from app.services.email_ingest import EmailIngestService
@@ -26,9 +30,11 @@ from app.services.tasks import process_email_task, fetch_and_process_emails_task
 from app.services.celery_app import celery_app
 from app.db.queries import ReconciliationQueries, PaymentQueries
 from app.db.connection import DatabasePool
+from app.utils.config import get_settings
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["email-processing"])
+settings = get_settings()
 
 MUTATION_KEYWORDS = [
     "mutation",
@@ -50,6 +56,17 @@ def _clean_html_cell(raw: str) -> str:
 
 def _normalize_header(header: str) -> str:
     return re.sub(r"\s+", " ", header.strip().lower())
+
+
+def _canonical_key(text: str) -> str:
+    """Normalize header/value keys for robust matching across formats.
+
+    Examples:
+    - TXN_ID -> txnid
+    - TransactionID -> transactionid
+    - Transaction Date & Time -> transactiondatetime
+    """
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
 
 def _extract_rows_from_html_table(body: str) -> List[Dict[str, str]]:
@@ -100,9 +117,12 @@ def _extract_rows_from_html_table(body: str) -> List[Dict[str, str]]:
 
 
 def _pick_value(source_fields: Dict[str, str], aliases: List[str]) -> str:
+    alias_keys = [_canonical_key(a) for a in aliases]
     for key, value in source_fields.items():
-        key_norm = _normalize_header(key)
-        if any(alias in key_norm for alias in aliases):
+        key_norm = _canonical_key(key)
+        if any(
+            alias and (alias in key_norm or key_norm in alias) for alias in alias_keys
+        ):
             return value
     return ""
 
@@ -126,26 +146,111 @@ def _detect_gateway(sender: str, subject: str, body: str) -> str:
 
 
 def _to_complaint_transaction(
-    source_fields: Dict[str, str],
+    source_fields: Dict[str, str], gateway: str
 ) -> ComplaintTransactionResponse:
-    ticket_id = _pick_value(source_fields, ["ticket id", "ticketid", "ticket"])
-    tx_id = _pick_value(source_fields, ["txn id", "transaction id", "trx id"])
-    merchant_invoice = _pick_value(
-        source_fields,
-        [
-            "merchant invoice",
-            "merchant trx",
-            "merchant transaction",
-            "merchant invoice no",
-            "ref_1",
-            "merchant invoice number",
-            "merchant trx id",
-        ],
-    )
-    amount_text = _pick_value(source_fields, ["amount", "txn amount"])
-    dt = _pick_value(
-        source_fields, ["transaction date", "date", "date & time", "transaction_date"]
-    )
+    common_ticket_aliases = ["ticket id", "ticketid", "ticket"]
+
+    field_map = {
+        "bkash": {
+            "transaction_id": ["transactionid", "transaction id", "txn id", "trx id"],
+            "invoice": [
+                "merchant invoice number",
+                "merchant invoice",
+                "invoice no",
+                "invoice",
+            ],
+            "date": [
+                "transaction date and time",
+                "transaction date & time",
+                "transaction date",
+                "date",
+            ],
+            "amount": ["transaction amount", "amount", "txn amount"],
+        },
+        "nagad": {
+            "transaction_id": [
+                "txn_id",
+                "txn id",
+                "transactionid",
+                "transaction id",
+                "trx id",
+            ],
+            "invoice": [
+                "ref_1",
+                "ref 1",
+                "merchant invoice number",
+                "merchant invoice",
+                "invoice",
+            ],
+            "date": [
+                "transaction_date & time",
+                "transaction date & time",
+                "transaction date and time",
+                "date",
+            ],
+            "amount": ["txn_amount", "txn amount", "transaction amount", "amount"],
+        },
+        "upay": {
+            "transaction_id": [
+                "txn id",
+                "transaction id",
+                "merchant trx id",
+                "merchant tr xid",
+            ],
+            "invoice": [
+                "merchant trx id",
+                "merchant transaction id",
+                "merchant trxid",
+                "merchant invoice number",
+            ],
+            "date": ["date", "transaction date", "transaction date and time"],
+            "amount": ["amount", "txn amount", "transaction amount"],
+        },
+        "ekpay": {
+            "transaction_id": ["transaction id", "txn id", "trx id", "merchant trx id"],
+            "invoice": [
+                "invoice",
+                "invoice no",
+                "merchant invoice",
+                "merchant invoice number",
+                "ref_1",
+            ],
+            "date": ["date", "transaction date", "transaction date and time"],
+            "amount": ["amount", "txn amount", "transaction amount"],
+        },
+        "unknown": {
+            "transaction_id": [
+                "txn id",
+                "txn_id",
+                "transaction id",
+                "transactionid",
+                "trx id",
+            ],
+            "invoice": [
+                "merchant invoice number",
+                "merchant invoice",
+                "merchant trx id",
+                "ref_1",
+                "invoice no",
+            ],
+            "date": [
+                "transaction date and time",
+                "transaction date & time",
+                "transaction_date & time",
+                "date",
+            ],
+            "amount": ["amount", "txn amount", "txn_amount", "transaction amount"],
+        },
+    }
+
+    gateway_key = (gateway or "unknown").lower()
+    alias = field_map.get(gateway_key, field_map["unknown"])
+
+    ticket_id = _pick_value(source_fields, common_ticket_aliases)
+    tx_id = _pick_value(source_fields, alias["transaction_id"])
+    merchant_invoice = _pick_value(source_fields, alias["invoice"])
+    amount_text = _pick_value(source_fields, alias["amount"])
+    dt = _pick_value(source_fields, alias["date"])
     amount_val = None
     if amount_text:
         match = re.search(r"\d+(?:\.\d+)?", amount_text.replace(",", ""))
@@ -167,6 +272,110 @@ def _to_complaint_transaction(
 def _find_keyword_hits(text: str) -> List[str]:
     text_norm = text.lower()
     return [kw for kw in MUTATION_KEYWORDS if kw in text_norm]
+
+
+DIVISION_DB_MAP = {
+    "1": "mutation_barishal",
+    "2": "mutation_chattogram",
+    "3": "mutation_dhaka",
+    "4": "mutation_khulna",
+    "5": "mutation_rajshahi",
+    "6": "mutation_rangpur",
+    "7": "mutation_sylhet",
+    "8": "mutation_mymensingh",
+}
+
+
+def _query_mysql_one(query: str, params: tuple = ()) -> Dict | None:
+    conn = mysql.connector.connect(
+        host=settings.DB_HOST,
+        port=settings.DB_PORT,
+        user=settings.DB_USER,
+        password=settings.DB_PASSWORD,
+    )
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(query, params)
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _query_sqlite_one(query: str, params: tuple = ()) -> Dict | None:
+    conn = sqlite3.connect(settings.DB_SQLITE_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _parse_client_unique_id(client_unique_id: str) -> tuple[str | None, str | None]:
+    if not client_unique_id:
+        return None, None
+    parts = client_unique_id.split("#")
+    if len(parts) < 3:
+        return None, None
+    return parts[1], parts[2]
+
+
+def _to_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _amount_matches(input_amount: float | None, db_amount) -> bool:
+    if input_amount is None:
+        return True
+    db_val = _to_float(db_amount)
+    if db_val is None:
+        return False
+    return abs(float(input_amount) - db_val) < 0.01
+
+
+def _find_in_history(invoice_no: str) -> bool:
+    # Best-effort cross-match in history table for failure explanation.
+    mysql_queries = [
+        (
+            "SELECT 1 AS found FROM pg_service.pg_payments_history WHERE pay_unique_id = %s LIMIT 1",
+            (invoice_no,),
+        )
+    ]
+
+    if invoice_no.isdigit() and len(invoice_no) > 2:
+        mysql_queries.append(
+            (
+                "SELECT 1 AS found FROM pg_service.pg_payments_history WHERE pg_payments_id = %s LIMIT 1",
+                (invoice_no[:-2],),
+            )
+        )
+
+    try:
+        if settings.DB_ENGINE.lower() == "sqlite":
+            row = _query_sqlite_one(
+                "SELECT 1 AS found FROM payments WHERE pay_unique_id = ? LIMIT 1",
+                (invoice_no,),
+            )
+            return bool(row)
+
+        for query, params in mysql_queries:
+            try:
+                row = _query_mysql_one(query, params)
+                if row:
+                    return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return False
 
 
 @router.get("/email/unread-complaints", response_model=UnreadComplaintFetchResponse)
@@ -196,7 +405,7 @@ async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
 
             gateway = _detect_gateway(from_email, subject, body)
             rows = _extract_rows_from_html_table(body)
-            tx_rows = [_to_complaint_transaction(r) for r in rows]
+            tx_rows = [_to_complaint_transaction(r, gateway) for r in rows]
             tx_rows = [
                 t
                 for t in tx_rows
@@ -223,6 +432,136 @@ async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
 
     except Exception as e:
         logger.error(f"Error extracting unread complaints: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/email/reconcile-transaction",
+    response_model=ReconcileTransactionResponse,
+)
+async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
+    """
+    Reconcile a single transaction using PDF flow:
+    1) pg_service.challan
+    2) pg_service.pg_payments
+    3) divisional_db.payments
+    4) pg_payments_history cross-match for failure explanation
+    """
+    tx_id = request.transaction_id
+    invoice_no = request.mutation_invoice_no
+
+    try:
+        # Step 1: Check challan table
+        if settings.DB_ENGINE.lower() == "sqlite":
+            challan_row = _query_sqlite_one(
+                "SELECT transaction_id AS trns_req_id FROM challans WHERE transaction_id = ? LIMIT 1",
+                (tx_id,),
+            )
+        else:
+            challan_row = _query_mysql_one(
+                """
+                SELECT trns_req_id
+                FROM pg_service.challan
+                WHERE trns_req_id = %s
+                  AND challan_generation_status NOT IN (-50, 51, 50, -51, 99)
+                LIMIT 1
+                """,
+                (tx_id,),
+            )
+
+        if challan_row:
+            return ReconcileTransactionResponse(
+                transaction_id=tx_id,
+                mutation_invoice_no=invoice_no,
+                status="Success",
+                reconciliation_source="pg_service.challan",
+                message="Transaction found and verified successfully in challan table.",
+            )
+
+        # Step 2: Check pg_payments
+        if settings.DB_ENGINE.lower() == "sqlite":
+            pg_payment = _query_sqlite_one(
+                """
+                SELECT pay_unique_id, transaction_id, amount, payment_date, status
+                FROM payments
+                WHERE pay_unique_id = ?
+                LIMIT 1
+                """,
+                (invoice_no,),
+            )
+            division_id, application_id = None, None
+        else:
+            pg_payment = _query_mysql_one(
+                """
+                SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
+                FROM pg_service.pg_payments
+                WHERE pay_unique_id = %s
+                LIMIT 1
+                """,
+                (invoice_no,),
+            )
+            division_id, application_id = _parse_client_unique_id(
+                (pg_payment or {}).get("client_unique_id", "")
+            )
+
+        # Step 3: Check divisional DB
+        if pg_payment:
+            if settings.DB_ENGINE.lower() == "sqlite":
+                divisional_payment = _query_sqlite_one(
+                    """
+                    SELECT pay_unique_id, transaction_id, amount, payment_date, status
+                    FROM payments
+                    WHERE pay_unique_id = ? OR transaction_id = ?
+                    LIMIT 1
+                    """,
+                    (invoice_no, tx_id),
+                )
+            else:
+                divisional_db = DIVISION_DB_MAP.get(str(division_id or ""))
+                divisional_payment = None
+                if divisional_db and application_id:
+                    divisional_payment = _query_mysql_one(
+                        f"""
+                        SELECT application_id, transaction_id, amount, request_date, status
+                        FROM {divisional_db}.payments
+                        WHERE application_id = %s
+                        LIMIT 1
+                        """,
+                        (application_id,),
+                    )
+
+            if divisional_payment and _amount_matches(
+                request.amount, divisional_payment.get("amount")
+            ):
+                return ReconcileTransactionResponse(
+                    transaction_id=tx_id,
+                    mutation_invoice_no=invoice_no,
+                    status="Success",
+                    reconciliation_source="divisional_db.payments",
+                    message="Transaction verified successfully from divisional database.",
+                )
+
+            if divisional_payment:
+                return ReconcileTransactionResponse(
+                    transaction_id=tx_id,
+                    mutation_invoice_no=invoice_no,
+                    status="Hold",
+                    reconciliation_source="divisional_db.payments",
+                    message="Record found but amount/date verification mismatch. Manual review required.",
+                )
+
+        # Step 4: Not found / history cross-match
+        _ = _find_in_history(invoice_no)
+        return ReconcileTransactionResponse(
+            transaction_id=tx_id,
+            mutation_invoice_no=invoice_no,
+            status="Failed",
+            reconciliation_source="not_found",
+            message="Transaction record missing in pg_service and divisional db. Cross-matched with pg_payments_history.",
+        )
+
+    except Exception as e:
+        logger.error(f"Reconciliation endpoint error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
