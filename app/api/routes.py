@@ -5,7 +5,6 @@ FastAPI routes for email processing
 import html
 import logging
 import re
-import sqlite3
 from datetime import datetime
 from typing import Dict, List
 
@@ -274,24 +273,13 @@ def _find_keyword_hits(text: str) -> List[str]:
     return [kw for kw in MUTATION_KEYWORDS if kw in text_norm]
 
 
-DIVISION_DB_MAP = {
-    "1": "mutation_barishal",
-    "2": "mutation_chattogram",
-    "3": "mutation_dhaka",
-    "4": "mutation_khulna",
-    "5": "mutation_rajshahi",
-    "6": "mutation_rangpur",
-    "7": "mutation_sylhet",
-    "8": "mutation_mymensingh",
-}
-
-
-def _query_mysql_one(query: str, params: tuple = ()) -> Dict | None:
+def _query_mysql_one(query: str, params: tuple = (), database: str | None = None) -> Dict | None:
     conn = mysql.connector.connect(
         host=settings.DB_HOST,
         port=settings.DB_PORT,
         user=settings.DB_USER,
         password=settings.DB_PASSWORD,
+        database=database,
     )
     try:
         cursor = conn.cursor(dictionary=True)
@@ -300,19 +288,6 @@ def _query_mysql_one(query: str, params: tuple = ()) -> Dict | None:
     finally:
         cursor.close()
         conn.close()
-
-
-def _query_sqlite_one(query: str, params: tuple = ()) -> Dict | None:
-    conn = sqlite3.connect(settings.DB_SQLITE_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        cursor = conn.cursor()
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-        return dict(row) if row else None
-    finally:
-        conn.close()
-
 
 def _parse_client_unique_id(client_unique_id: str) -> tuple[str | None, str | None]:
     if not client_unique_id:
@@ -344,31 +319,25 @@ def _amount_matches(input_amount: float | None, db_amount) -> bool:
 def _find_in_history(invoice_no: str) -> bool:
     # Best-effort cross-match in history table for failure explanation.
     mysql_queries = [
-        (
-            "SELECT 1 AS found FROM pg_service.pg_payments_history WHERE pay_unique_id = %s LIMIT 1",
-            (invoice_no,),
-        )
+        ("SELECT 1 AS found FROM pg_payments_history WHERE pay_unique_id = %s LIMIT 1", (invoice_no,))
     ]
 
     if invoice_no.isdigit() and len(invoice_no) > 2:
         mysql_queries.append(
             (
-                "SELECT 1 AS found FROM pg_service.pg_payments_history WHERE pg_payments_id = %s LIMIT 1",
+                "SELECT 1 AS found FROM pg_payments_history WHERE pg_payments_id = %s LIMIT 1",
                 (invoice_no[:-2],),
             )
         )
 
     try:
-        if settings.DB_ENGINE.lower() == "sqlite":
-            row = _query_sqlite_one(
-                "SELECT 1 AS found FROM payments WHERE pay_unique_id = ? LIMIT 1",
-                (invoice_no,),
-            )
-            return bool(row)
-
         for query, params in mysql_queries:
             try:
-                row = _query_mysql_one(query, params)
+                row = _query_mysql_one(
+                    query,
+                    params,
+                    database=settings.PG_SERVICE_DB_NAME,
+                )
                 if row:
                     return True
             except Exception:
@@ -452,22 +421,17 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
 
     try:
         # Step 1: Check challan table
-        if settings.DB_ENGINE.lower() == "sqlite":
-            challan_row = _query_sqlite_one(
-                "SELECT transaction_id AS trns_req_id FROM challans WHERE transaction_id = ? LIMIT 1",
-                (tx_id,),
-            )
-        else:
-            challan_row = _query_mysql_one(
-                """
-                SELECT trns_req_id
-                FROM pg_service.challan
-                WHERE trns_req_id = %s
-                  AND challan_generation_status NOT IN (-50, 51, 50, -51, 99)
-                LIMIT 1
-                """,
-                (tx_id,),
-            )
+        challan_row = _query_mysql_one(
+            """
+            SELECT trns_req_id
+            FROM challan
+            WHERE trns_req_id = %s
+              AND challan_generation_status NOT IN (-50, 51, 50, -51, 99)
+            LIMIT 1
+            """,
+            (tx_id,),
+            database=settings.PG_SERVICE_DB_NAME,
+        )
 
         if challan_row:
             return ReconcileTransactionResponse(
@@ -478,57 +442,35 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                 message="Transaction found and verified successfully in challan table.",
             )
 
-        # Step 2: Check pg_payments
-        if settings.DB_ENGINE.lower() == "sqlite":
-            pg_payment = _query_sqlite_one(
-                """
-                SELECT pay_unique_id, transaction_id, amount, payment_date, status
-                FROM payments
-                WHERE pay_unique_id = ?
-                LIMIT 1
-                """,
-                (invoice_no,),
-            )
-            division_id, application_id = None, None
-        else:
-            pg_payment = _query_mysql_one(
-                """
-                SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
-                FROM pg_service.pg_payments
-                WHERE pay_unique_id = %s
-                LIMIT 1
-                """,
-                (invoice_no,),
-            )
-            division_id, application_id = _parse_client_unique_id(
-                (pg_payment or {}).get("client_unique_id", "")
-            )
+        # Step 2: Check pg_service.pg_payments
+        pg_payment = _query_mysql_one(
+            """
+            SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
+            FROM pg_payments
+            WHERE pay_unique_id = %s
+            LIMIT 1
+            """,
+            (invoice_no,),
+            database=settings.PG_SERVICE_DB_NAME,
+        )
+        division_id, application_id = _parse_client_unique_id(
+            (pg_payment or {}).get("client_unique_id", "")
+        )
 
-        # Step 3: Check divisional DB
+        # Step 3: Check divisional DB (mutation_sylhet)
         if pg_payment:
-            if settings.DB_ENGINE.lower() == "sqlite":
-                divisional_payment = _query_sqlite_one(
+            divisional_payment = None
+            if application_id:
+                divisional_payment = _query_mysql_one(
                     """
-                    SELECT pay_unique_id, transaction_id, amount, payment_date, status
+                    SELECT application_id, transaction_id, amount, request_date, status
                     FROM payments
-                    WHERE pay_unique_id = ? OR transaction_id = ?
+                    WHERE application_id = %s
                     LIMIT 1
                     """,
-                    (invoice_no, tx_id),
+                    (application_id,),
+                    database=settings.DIVISIONAL_DB_NAME,
                 )
-            else:
-                divisional_db = DIVISION_DB_MAP.get(str(division_id or ""))
-                divisional_payment = None
-                if divisional_db and application_id:
-                    divisional_payment = _query_mysql_one(
-                        f"""
-                        SELECT application_id, transaction_id, amount, request_date, status
-                        FROM {divisional_db}.payments
-                        WHERE application_id = %s
-                        LIMIT 1
-                        """,
-                        (application_id,),
-                    )
 
             if divisional_payment and _amount_matches(
                 request.amount, divisional_payment.get("amount")
