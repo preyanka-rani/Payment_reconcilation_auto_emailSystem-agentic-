@@ -20,6 +20,18 @@ class Settings(BaseSettings):
     DB_NAME: str = "payment_reconciliation"
     PG_SERVICE_DB_NAME: str = "pg_service"
     DIVISIONAL_DB_NAME: str = "mutation_sylhet"
+
+    # Optional dedicated credentials per database (fallbacks to DB_* above)
+    PG_SERVICE_DB_HOST: Optional[str] = None
+    PG_SERVICE_DB_PORT: Optional[int] = None
+    PG_SERVICE_DB_USER: Optional[str] = None
+    PG_SERVICE_DB_PASSWORD: Optional[str] = None
+
+    DIVISIONAL_DB_HOST: Optional[str] = None
+    DIVISIONAL_DB_PORT: Optional[int] = None
+    DIVISIONAL_DB_USER: Optional[str] = None
+    DIVISIONAL_DB_PASSWORD: Optional[str] = None
+
     DB_SQLITE_PATH: str = "payment_reconciliation.db"
 
     # Groq API

@@ -129,11 +129,11 @@ class UnreadComplaintFetchResponse(BaseModel):
 class ReconcileTransactionRequest(BaseModel):
     """Input for step-2 reconciliation endpoint."""
 
-    ticket_id: Optional[str] = None
-    transaction_id: Optional[str] = None
+    transaction_id: str
     mutation_invoice_no: str
-    amount: Optional[float] = None
-    gateway: Optional[str] = None
+
+    class Config:
+        extra = "forbid"
 
 
 class ReconcileTransactionResponse(BaseModel):

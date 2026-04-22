@@ -273,21 +273,42 @@ def _find_keyword_hits(text: str) -> List[str]:
     return [kw for kw in MUTATION_KEYWORDS if kw in text_norm]
 
 
-def _query_mysql_one(query: str, params: tuple = (), database: str | None = None) -> Dict | None:
+def _query_mysql_one(
+    query: str, params: tuple = (), database: str | None = None
+) -> Dict | None:
+    if database == settings.PG_SERVICE_DB_NAME:
+        host = settings.PG_SERVICE_DB_HOST or settings.DB_HOST
+        port = settings.PG_SERVICE_DB_PORT or settings.DB_PORT
+        user = settings.PG_SERVICE_DB_USER or settings.DB_USER
+        password = settings.PG_SERVICE_DB_PASSWORD or settings.DB_PASSWORD
+    elif database == settings.DIVISIONAL_DB_NAME:
+        host = settings.DIVISIONAL_DB_HOST or settings.DB_HOST
+        port = settings.DIVISIONAL_DB_PORT or settings.DB_PORT
+        user = settings.DIVISIONAL_DB_USER or settings.DB_USER
+        password = settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD
+    else:
+        host = settings.DB_HOST
+        port = settings.DB_PORT
+        user = settings.DB_USER
+        password = settings.DB_PASSWORD
+
     conn = mysql.connector.connect(
-        host=settings.DB_HOST,
-        port=settings.DB_PORT,
-        user=settings.DB_USER,
-        password=settings.DB_PASSWORD,
+        host=host,
+        port=port,
+        user=user,
+        password=password,
         database=database,
     )
+    cursor = None
     try:
         cursor = conn.cursor(dictionary=True)
         cursor.execute(query, params)
         return cursor.fetchone()
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
         conn.close()
+
 
 def _parse_client_unique_id(client_unique_id: str) -> tuple[str | None, str | None]:
     if not client_unique_id:
@@ -309,17 +330,43 @@ def _to_float(value) -> float | None:
 
 def _amount_matches(input_amount: float | None, db_amount) -> bool:
     if input_amount is None:
-        return True
+        return False
     db_val = _to_float(db_amount)
     if db_val is None:
         return False
     return abs(float(input_amount) - db_val) < 0.01
 
 
+def _date_matches(pg_created_at, divisional_request_date) -> bool:
+    if not pg_created_at or not divisional_request_date:
+        return False
+
+    if isinstance(pg_created_at, datetime):
+        pg_date = pg_created_at.date()
+    else:
+        try:
+            pg_date = datetime.fromisoformat(str(pg_created_at)).date()
+        except ValueError:
+            return False
+
+    if isinstance(divisional_request_date, datetime):
+        div_date = divisional_request_date.date()
+    else:
+        try:
+            div_date = datetime.fromisoformat(str(divisional_request_date)).date()
+        except ValueError:
+            return False
+
+    return pg_date == div_date
+
+
 def _find_in_history(invoice_no: str) -> bool:
     # Best-effort cross-match in history table for failure explanation.
     mysql_queries = [
-        ("SELECT 1 AS found FROM pg_payments_history WHERE pay_unique_id = %s LIMIT 1", (invoice_no,))
+        (
+            "SELECT 1 AS found FROM pg_payments_history WHERE pay_unique_id = %s LIMIT 1",
+            (invoice_no,),
+        )
     ]
 
     if invoice_no.isdigit() and len(invoice_no) > 2:
@@ -442,7 +489,7 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                 message="Transaction found and verified successfully in challan table.",
             )
 
-        # Step 2: Check pg_service.pg_payments
+        # Step 2: Check pg_service.pg_payments by pay_unique_id
         pg_payment = _query_mysql_one(
             """
             SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
@@ -453,11 +500,41 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
             (invoice_no,),
             database=settings.PG_SERVICE_DB_NAME,
         )
-        division_id, application_id = _parse_client_unique_id(
+
+        _, application_id = _parse_client_unique_id(
             (pg_payment or {}).get("client_unique_id", "")
         )
 
-        # Step 3: Check divisional DB (mutation_sylhet)
+        if (
+            pg_payment
+            and pg_payment.get("transaction_id")
+            and pg_payment.get("transaction_id") != tx_id
+        ):
+            return ReconcileTransactionResponse(
+                transaction_id=tx_id,
+                mutation_invoice_no=invoice_no,
+                status="Hold",
+                reconciliation_source="pg_service.pg_payments",
+                message="Transaction ID mismatch between request and pg_service.pg_payments for this invoice.",
+            )
+
+        # Step 2.1: PDF parity - check whether this client_unique_id has any success row in pg_payments
+        pg_has_success_status = False
+        if pg_payment and pg_payment.get("client_unique_id"):
+            success_row = _query_mysql_one(
+                """
+                SELECT 1 AS found
+                FROM pg_payments
+                WHERE client_unique_id = %s
+                  AND status = 1
+                LIMIT 1
+                """,
+                (pg_payment.get("client_unique_id"),),
+                database=settings.PG_SERVICE_DB_NAME,
+            )
+            pg_has_success_status = bool(success_row)
+
+        # Step 3: Check divisional DB by application_id
         if pg_payment:
             divisional_payment = None
             if application_id:
@@ -472,9 +549,31 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                     database=settings.DIVISIONAL_DB_NAME,
                 )
 
-            if divisional_payment and _amount_matches(
-                request.amount, divisional_payment.get("amount")
+            amount_ok = divisional_payment and _amount_matches(
+                pg_payment.get("amount"), divisional_payment.get("amount")
+            )
+            date_ok = divisional_payment and _date_matches(
+                pg_payment.get("created_at"), divisional_payment.get("request_date")
+            )
+            divisional_status = (divisional_payment or {}).get("status")
+
+            if (
+                divisional_payment
+                and pg_has_success_status
+                and divisional_status in (-1, 3)
             ):
+                return ReconcileTransactionResponse(
+                    transaction_id=tx_id,
+                    mutation_invoice_no=invoice_no,
+                    status="Hold",
+                    reconciliation_source="divisional_db.payments",
+                    message=(
+                        "pg_service indicates success status but divisional payments status requires manual verification "
+                        "(PDF rule: status -1 or 3)."
+                    ),
+                )
+
+            if divisional_payment and amount_ok and date_ok:
                 return ReconcileTransactionResponse(
                     transaction_id=tx_id,
                     mutation_invoice_no=invoice_no,
@@ -489,7 +588,7 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                     mutation_invoice_no=invoice_no,
                     status="Hold",
                     reconciliation_source="divisional_db.payments",
-                    message="Record found but amount/date verification mismatch. Manual review required.",
+                    message="Record found but amount/date verification mismatch between pg_service.pg_payments and divisional payments. Manual review required.",
                 )
 
         # Step 4: Not found / history cross-match
