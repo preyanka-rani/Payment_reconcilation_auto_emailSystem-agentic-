@@ -144,3 +144,44 @@ class ReconcileTransactionResponse(BaseModel):
     status: str
     reconciliation_source: str
     message: str
+
+
+class FullPipelineRequest(BaseModel):
+    """Input for the full end-to-end pipeline endpoint."""
+
+    email_address: EmailStr
+    limit: int = Field(default=10, ge=1, le=100)
+
+    class Config:
+        extra = "forbid"
+
+
+class FullPipelineTransactionResponse(ComplaintTransactionResponse):
+    """Parsed complaint transaction plus reconciliation result."""
+
+    status: str
+    reconciliation_source: str
+    message: str
+    feedback_sent: bool = False
+
+
+class FullPipelineEmailResponse(BaseModel):
+    """Processed unread email and all reconciled transactions."""
+
+    msg_id: Optional[str] = None
+    sender: str
+    email_subject: str
+    gateway: str
+    transactions: List[FullPipelineTransactionResponse] = []
+
+
+class FullPipelineResponse(BaseModel):
+    """Output for the full end-to-end pipeline endpoint."""
+
+    status: str
+    recipient_email: EmailStr
+    fetched_emails_count: int
+    processed_transactions_count: int
+    feedback_emails_sent: int
+    data: List[FullPipelineEmailResponse] = []
+    errors: List[str] = []

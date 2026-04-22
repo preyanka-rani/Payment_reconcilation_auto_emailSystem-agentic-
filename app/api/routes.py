@@ -13,6 +13,10 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from app.api.schemas import (
     ComplaintEmailResponse,
     ComplaintTransactionResponse,
+    FullPipelineEmailResponse,
+    FullPipelineRequest,
+    FullPipelineResponse,
+    FullPipelineTransactionResponse,
     ProcessEmailRequest,
     ProcessingResultResponse,
     ReconciliationLogResponse,
@@ -25,6 +29,7 @@ from app.api.schemas import (
 )
 from app.workflows.orchestration import run_workflow_sync
 from app.services.email_ingest import EmailIngestService
+from app.services.email_send import EmailSendService
 from app.services.tasks import process_email_task, fetch_and_process_emails_task
 from app.services.celery_app import celery_app
 from app.db.queries import ReconciliationQueries, PaymentQueries
@@ -394,6 +399,350 @@ def _find_in_history(invoice_no: str) -> bool:
         return False
 
 
+def _extract_transaction_items(
+    email_data: Dict,
+) -> tuple[str, str, str, List[ComplaintTransactionResponse]]:
+    subject = email_data.get("subject", "") or ""
+    body = email_data.get("body", "") or ""
+    raw_from = email_data.get("from", "") or ""
+    sender = _extract_email_address(raw_from)
+    gateway = _detect_gateway(sender, subject, body)
+    rows = _extract_rows_from_html_table(body)
+    tx_rows = [_to_complaint_transaction(row, gateway) for row in rows]
+    tx_rows = [
+        transaction
+        for transaction in tx_rows
+        if transaction.transaction_id
+        or transaction.mutation_invoice_no
+        or transaction.amount is not None
+    ]
+    return sender, subject, gateway, tx_rows
+
+
+def _reconcile_transaction(
+    transaction_id: str, mutation_invoice_no: str
+) -> ReconcileTransactionResponse:
+    """Run the transaction reconciliation rules and return the final decision."""
+    tx_id = transaction_id
+    invoice_no = mutation_invoice_no
+
+    logger.info(
+        "[reconcile-transaction] Request received | transaction_id=%s | mutation_invoice_no=%s",
+        tx_id,
+        invoice_no,
+    )
+
+    def _build_response(
+        status: str,
+        source: str,
+        message: str,
+    ) -> ReconcileTransactionResponse:
+        logger.info(
+            "[reconcile-transaction] Final decision | transaction_id=%s | mutation_invoice_no=%s | status=%s | source=%s | message=%s",
+            tx_id,
+            invoice_no,
+            status,
+            source,
+            message,
+        )
+        return ReconcileTransactionResponse(
+            transaction_id=tx_id,
+            mutation_invoice_no=invoice_no,
+            status=status,
+            reconciliation_source=source,
+            message=message,
+        )
+
+    logger.info(
+        "[reconcile-transaction] Step 1 | Checking pg_service.challan for trns_req_id=%s",
+        tx_id,
+    )
+    challan_row = _query_mysql_one(
+        """
+        SELECT trns_req_id
+        FROM challan
+        WHERE trns_req_id = %s
+          AND challan_generation_status NOT IN (-50, 51, 50, -51, 99)
+        LIMIT 1
+        """,
+        (tx_id,),
+        database=settings.PG_SERVICE_DB_NAME,
+    )
+    logger.info(
+        "[reconcile-transaction] Step 1 result | challan_row=%s",
+        challan_row,
+    )
+
+    if challan_row:
+        return _build_response(
+            status="Success",
+            source="pg_service.challan",
+            message="Transaction found and verified successfully in challan table.",
+        )
+
+    logger.info(
+        "[reconcile-transaction] Step 2 | Checking pg_service.pg_payments for pay_unique_id=%s",
+        invoice_no,
+    )
+    pg_payment = _query_mysql_one(
+        """
+        SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
+        FROM pg_payments
+        WHERE pay_unique_id = %s
+        LIMIT 1
+        """,
+        (invoice_no,),
+        database=settings.PG_SERVICE_DB_NAME,
+    )
+    logger.info(
+        "[reconcile-transaction] Step 2 result | pg_payment=%s",
+        pg_payment,
+    )
+
+    _, application_id = _parse_client_unique_id(
+        (pg_payment or {}).get("client_unique_id", "")
+    )
+    logger.info(
+        "[reconcile-transaction] Parsed client_unique_id | application_id=%s",
+        application_id,
+    )
+
+    if (
+        pg_payment
+        and pg_payment.get("transaction_id")
+        and pg_payment.get("transaction_id") != tx_id
+    ):
+        return _build_response(
+            status="Hold",
+            source="pg_service.pg_payments",
+            message="Transaction ID mismatch between request and pg_service.pg_payments for this invoice.",
+        )
+
+    pg_has_success_status = False
+    if pg_payment and pg_payment.get("client_unique_id"):
+        logger.info(
+            "[reconcile-transaction] Step 2.1 | Checking success status for client_unique_id=%s",
+            pg_payment.get("client_unique_id"),
+        )
+        success_row = _query_mysql_one(
+            """
+            SELECT 1 AS found
+            FROM pg_payments
+            WHERE client_unique_id = %s
+              AND status = 1
+            LIMIT 1
+            """,
+            (pg_payment.get("client_unique_id"),),
+            database=settings.PG_SERVICE_DB_NAME,
+        )
+        pg_has_success_status = bool(success_row)
+        logger.info(
+            "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
+            pg_has_success_status,
+        )
+
+    if pg_payment:
+        divisional_payment = None
+        if application_id:
+            logger.info(
+                "[reconcile-transaction] Step 3 | Checking divisional_db.payments for application_id=%s",
+                application_id,
+            )
+            divisional_payment = _query_mysql_one(
+                """
+                SELECT application_id, transaction_id, amount, request_date, status
+                FROM payments
+                WHERE application_id = %s
+                LIMIT 1
+                """,
+                (application_id,),
+                database=settings.DIVISIONAL_DB_NAME,
+            )
+            logger.info(
+                "[reconcile-transaction] Step 3 result | divisional_payment=%s",
+                divisional_payment,
+            )
+        else:
+            logger.info(
+                "[reconcile-transaction] Step 3 skipped | no application_id parsed from client_unique_id"
+            )
+
+        amount_ok = divisional_payment and _amount_matches(
+            pg_payment.get("amount"), divisional_payment.get("amount")
+        )
+        date_ok = divisional_payment and _date_matches(
+            pg_payment.get("created_at"), divisional_payment.get("request_date")
+        )
+        divisional_status = (divisional_payment or {}).get("status")
+        logger.info(
+            "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
+            bool(amount_ok),
+            bool(date_ok),
+            divisional_status,
+        )
+
+        if (
+            divisional_payment
+            and pg_has_success_status
+            and divisional_status in (-1, 3)
+        ):
+            return _build_response(
+                status="Hold",
+                source="divisional_db.payments",
+                message=(
+                    "pg_service indicates success status but divisional payments status requires manual verification "
+                    "(PDF rule: status -1 or 3)."
+                ),
+            )
+
+        if divisional_payment and amount_ok and date_ok:
+            return _build_response(
+                status="Success",
+                source="divisional_db.payments",
+                message="Transaction verified successfully from divisional database.",
+            )
+
+        if divisional_payment:
+            return _build_response(
+                status="Hold",
+                source="divisional_db.payments",
+                message="Record found but amount/date verification mismatch between pg_service.pg_payments and divisional payments. Manual review required.",
+            )
+
+    logger.info(
+        "[reconcile-transaction] Step 4 | Cross-checking pg_payments_history for invoice_no=%s",
+        invoice_no,
+    )
+    history_found = _find_in_history(invoice_no)
+    logger.info(
+        "[reconcile-transaction] Step 4 result | history_found=%s",
+        history_found,
+    )
+    return _build_response(
+        status="Failed",
+        source="not_found",
+        message="Transaction record missing in pg_service and divisional db. Cross-matched with pg_payments_history.",
+    )
+
+
+async def _process_full_pipeline(
+    recipient_email: str, limit: int
+) -> FullPipelineResponse:
+    logger.info(
+        "[full-pipeline] Starting | recipient_email=%s | limit=%s",
+        recipient_email,
+        limit,
+    )
+
+    email_service = EmailIngestService()
+    sender_service = EmailSendService()
+    unread_emails = email_service.fetch_unread_emails(limit=limit)
+
+    processed_emails: List[FullPipelineEmailResponse] = []
+    processed_transactions_count = 0
+    feedback_emails_sent = 0
+    errors: List[str] = []
+
+    for mail in unread_emails:
+        msg_id = mail.get("msg_id")
+        sender, subject, gateway, transactions = _extract_transaction_items(mail)
+
+        logger.info(
+            "[full-pipeline] Email loaded | msg_id=%s | sender=%s | subject=%s | gateway=%s | transactions=%s",
+            msg_id,
+            sender,
+            subject,
+            gateway,
+            len(transactions),
+        )
+
+        processed_transaction_items: List[FullPipelineTransactionResponse] = []
+
+        for transaction in transactions:
+            tx_id = transaction.transaction_id or ""
+            invoice_no = transaction.mutation_invoice_no or ""
+            logger.info(
+                "[full-pipeline] Processing transaction | transaction_id=%s | mutation_invoice_no=%s",
+                tx_id,
+                invoice_no,
+            )
+
+            reconciliation = _reconcile_transaction(tx_id, invoice_no)
+            processed_transactions_count += 1
+
+            feedback_data = {
+                "decision": reconciliation.status.upper(),
+                "reason": reconciliation.message,
+                "transaction_id": tx_id or invoice_no,
+                "amount": transaction.amount,
+                "currency": "INR",
+            }
+            subject_line = f"Payment Verification Result - {reconciliation.status} - {tx_id or invoice_no}"
+
+            feedback_sent = await sender_service.send_feedback_email(
+                recipient_email=recipient_email,
+                subject=subject_line,
+                feedback_data=feedback_data,
+            )
+            if feedback_sent:
+                feedback_emails_sent += 1
+            else:
+                errors.append(
+                    f"Failed to send feedback email for transaction_id={tx_id or invoice_no}"
+                )
+
+            processed_transaction_items.append(
+                FullPipelineTransactionResponse(
+                    ticket_id=transaction.ticket_id,
+                    transaction_id=transaction.transaction_id,
+                    mutation_invoice_no=transaction.mutation_invoice_no,
+                    amount=transaction.amount,
+                    date=transaction.date,
+                    status=reconciliation.status,
+                    reconciliation_source=reconciliation.reconciliation_source,
+                    message=reconciliation.message,
+                    feedback_sent=feedback_sent,
+                )
+            )
+
+        if msg_id:
+            try:
+                email_service.mark_as_read(msg_id)
+                logger.info("[full-pipeline] Marked email as read | msg_id=%s", msg_id)
+            except Exception as exc:
+                error_message = f"Failed to mark email {msg_id} as read: {exc}"
+                errors.append(error_message)
+                logger.exception("[full-pipeline] %s", error_message)
+
+        processed_emails.append(
+            FullPipelineEmailResponse(
+                msg_id=msg_id,
+                sender=sender,
+                email_subject=subject,
+                gateway=gateway,
+                transactions=processed_transaction_items,
+            )
+        )
+
+    response = FullPipelineResponse(
+        status="success",
+        recipient_email=recipient_email,
+        fetched_emails_count=len(unread_emails),
+        processed_transactions_count=processed_transactions_count,
+        feedback_emails_sent=feedback_emails_sent,
+        data=processed_emails,
+        errors=errors,
+    )
+    logger.info(
+        "[full-pipeline] Completed | fetched_emails=%s | processed_transactions=%s | feedback_sent=%s | errors=%s",
+        response.fetched_emails_count,
+        response.processed_transactions_count,
+        response.feedback_emails_sent,
+        len(response.errors),
+    )
+    return response
+
+
 @router.get("/email/unread-complaints", response_model=UnreadComplaintFetchResponse)
 async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
     """
@@ -463,218 +812,34 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
     3) divisional_db.payments
     4) pg_payments_history cross-match for failure explanation
     """
-    tx_id = request.transaction_id
-    invoice_no = request.mutation_invoice_no
-
     try:
-        logger.info(
-            "[reconcile-transaction] Request received | transaction_id=%s | mutation_invoice_no=%s",
-            tx_id,
-            invoice_no,
-        )
-
-        def _build_response(
-            status: str,
-            source: str,
-            message: str,
-        ) -> ReconcileTransactionResponse:
-            logger.info(
-                "[reconcile-transaction] Final decision | transaction_id=%s | mutation_invoice_no=%s | status=%s | source=%s | message=%s",
-                tx_id,
-                invoice_no,
-                status,
-                source,
-                message,
-            )
-            return ReconcileTransactionResponse(
-                transaction_id=tx_id,
-                mutation_invoice_no=invoice_no,
-                status=status,
-                reconciliation_source=source,
-                message=message,
-            )
-
-        # Step 1: Check challan table
-        logger.info(
-            "[reconcile-transaction] Step 1 | Checking pg_service.challan for trns_req_id=%s",
-            tx_id,
-        )
-        challan_row = _query_mysql_one(
-            """
-            SELECT trns_req_id
-            FROM challan
-            WHERE trns_req_id = %s
-              AND challan_generation_status NOT IN (-50, 51, 50, -51, 99)
-            LIMIT 1
-            """,
-            (tx_id,),
-            database=settings.PG_SERVICE_DB_NAME,
-        )
-        logger.info(
-            "[reconcile-transaction] Step 1 result | challan_row=%s",
-            challan_row,
-        )
-
-        if challan_row:
-            return _build_response(
-                status="Success",
-                source="pg_service.challan",
-                message="Transaction found and verified successfully in challan table.",
-            )
-
-        # Step 2: Check pg_service.pg_payments by pay_unique_id
-        logger.info(
-            "[reconcile-transaction] Step 2 | Checking pg_service.pg_payments for pay_unique_id=%s",
-            invoice_no,
-        )
-        pg_payment = _query_mysql_one(
-            """
-            SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
-            FROM pg_payments
-            WHERE pay_unique_id = %s
-            LIMIT 1
-            """,
-            (invoice_no,),
-            database=settings.PG_SERVICE_DB_NAME,
-        )
-        logger.info(
-            "[reconcile-transaction] Step 2 result | pg_payment=%s",
-            pg_payment,
-        )
-
-        _, application_id = _parse_client_unique_id(
-            (pg_payment or {}).get("client_unique_id", "")
-        )
-        logger.info(
-            "[reconcile-transaction] Parsed client_unique_id | application_id=%s",
-            application_id,
-        )
-
-        if (
-            pg_payment
-            and pg_payment.get("transaction_id")
-            and pg_payment.get("transaction_id") != tx_id
-        ):
-            return _build_response(
-                status="Hold",
-                source="pg_service.pg_payments",
-                message="Transaction ID mismatch between request and pg_service.pg_payments for this invoice.",
-            )
-
-        # Step 2.1: PDF parity - check whether this client_unique_id has any success row in pg_payments
-        pg_has_success_status = False
-        if pg_payment and pg_payment.get("client_unique_id"):
-            logger.info(
-                "[reconcile-transaction] Step 2.1 | Checking success status for client_unique_id=%s",
-                pg_payment.get("client_unique_id"),
-            )
-            success_row = _query_mysql_one(
-                """
-                SELECT 1 AS found
-                FROM pg_payments
-                WHERE client_unique_id = %s
-                  AND status = 1
-                LIMIT 1
-                """,
-                (pg_payment.get("client_unique_id"),),
-                database=settings.PG_SERVICE_DB_NAME,
-            )
-            pg_has_success_status = bool(success_row)
-            logger.info(
-                "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
-                pg_has_success_status,
-            )
-
-        # Step 3: Check divisional DB by application_id
-        if pg_payment:
-            divisional_payment = None
-            if application_id:
-                logger.info(
-                    "[reconcile-transaction] Step 3 | Checking divisional_db.payments for application_id=%s",
-                    application_id,
-                )
-                divisional_payment = _query_mysql_one(
-                    """
-                    SELECT application_id, transaction_id, amount, request_date, status
-                    FROM payments
-                    WHERE application_id = %s
-                    LIMIT 1
-                    """,
-                    (application_id,),
-                    database=settings.DIVISIONAL_DB_NAME,
-                )
-                logger.info(
-                    "[reconcile-transaction] Step 3 result | divisional_payment=%s",
-                    divisional_payment,
-                )
-            else:
-                logger.info(
-                    "[reconcile-transaction] Step 3 skipped | no application_id parsed from client_unique_id"
-                )
-
-            amount_ok = divisional_payment and _amount_matches(
-                pg_payment.get("amount"), divisional_payment.get("amount")
-            )
-            date_ok = divisional_payment and _date_matches(
-                pg_payment.get("created_at"), divisional_payment.get("request_date")
-            )
-            divisional_status = (divisional_payment or {}).get("status")
-            logger.info(
-                "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
-                bool(amount_ok),
-                bool(date_ok),
-                divisional_status,
-            )
-
-            if (
-                divisional_payment
-                and pg_has_success_status
-                and divisional_status in (-1, 3)
-            ):
-                return _build_response(
-                    status="Hold",
-                    source="divisional_db.payments",
-                    message=(
-                        "pg_service indicates success status but divisional payments status requires manual verification "
-                        "(PDF rule: status -1 or 3)."
-                    ),
-                )
-
-            if divisional_payment and amount_ok and date_ok:
-                return _build_response(
-                    status="Success",
-                    source="divisional_db.payments",
-                    message="Transaction verified successfully from divisional database.",
-                )
-
-            if divisional_payment:
-                return _build_response(
-                    status="Hold",
-                    source="divisional_db.payments",
-                    message="Record found but amount/date verification mismatch between pg_service.pg_payments and divisional payments. Manual review required.",
-                )
-
-        # Step 4: Not found / history cross-match
-        logger.info(
-            "[reconcile-transaction] Step 4 | Cross-checking pg_payments_history for invoice_no=%s",
-            invoice_no,
-        )
-        history_found = _find_in_history(invoice_no)
-        logger.info(
-            "[reconcile-transaction] Step 4 result | history_found=%s",
-            history_found,
-        )
-        return _build_response(
-            status="Failed",
-            source="not_found",
-            message="Transaction record missing in pg_service and divisional db. Cross-matched with pg_payments_history.",
+        return _reconcile_transaction(
+            request.transaction_id, request.mutation_invoice_no
         )
 
     except Exception as e:
         logger.exception(
             "[reconcile-transaction] Unhandled error | transaction_id=%s | mutation_invoice_no=%s",
-            tx_id,
-            invoice_no,
+            request.transaction_id,
+            request.mutation_invoice_no,
+        )
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/email/full-pipeline", response_model=FullPipelineResponse)
+async def full_pipeline_endpoint(request: FullPipelineRequest):
+    """Run the complete unread-mail -> reconciliation -> feedback pipeline."""
+
+    try:
+        return await _process_full_pipeline(
+            recipient_email=request.email_address,
+            limit=request.limit,
+        )
+    except Exception as e:
+        logger.exception(
+            "[full-pipeline] Unhandled error | recipient_email=%s | limit=%s",
+            request.email_address,
+            request.limit,
         )
         raise HTTPException(status_code=500, detail=str(e))
 
