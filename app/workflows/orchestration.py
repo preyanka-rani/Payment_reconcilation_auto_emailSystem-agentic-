@@ -4,15 +4,15 @@ LangGraph workflow orchestration
 
 from langgraph.graph import StateGraph, END
 from app.workflows.state import WorkflowState
-from app.agents.reconciliation_agents import (
+from app.agents import (
     EmailAgent,
     ParserAgent,
     ValidationAgent,
     ReconciliationAgent,
     DecisionAgent,
     LoggerAgent,
+    MailAgent,
 )
-from app.agents.mail_agent import MailAgent
 import logging
 
 logger = logging.getLogger(__name__)
