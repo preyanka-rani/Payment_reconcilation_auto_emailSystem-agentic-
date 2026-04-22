@@ -467,7 +467,38 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
     invoice_no = request.mutation_invoice_no
 
     try:
+        logger.info(
+            "[reconcile-transaction] Request received | transaction_id=%s | mutation_invoice_no=%s",
+            tx_id,
+            invoice_no,
+        )
+
+        def _build_response(
+            status: str,
+            source: str,
+            message: str,
+        ) -> ReconcileTransactionResponse:
+            logger.info(
+                "[reconcile-transaction] Final decision | transaction_id=%s | mutation_invoice_no=%s | status=%s | source=%s | message=%s",
+                tx_id,
+                invoice_no,
+                status,
+                source,
+                message,
+            )
+            return ReconcileTransactionResponse(
+                transaction_id=tx_id,
+                mutation_invoice_no=invoice_no,
+                status=status,
+                reconciliation_source=source,
+                message=message,
+            )
+
         # Step 1: Check challan table
+        logger.info(
+            "[reconcile-transaction] Step 1 | Checking pg_service.challan for trns_req_id=%s",
+            tx_id,
+        )
         challan_row = _query_mysql_one(
             """
             SELECT trns_req_id
@@ -479,17 +510,23 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
             (tx_id,),
             database=settings.PG_SERVICE_DB_NAME,
         )
+        logger.info(
+            "[reconcile-transaction] Step 1 result | challan_row=%s",
+            challan_row,
+        )
 
         if challan_row:
-            return ReconcileTransactionResponse(
-                transaction_id=tx_id,
-                mutation_invoice_no=invoice_no,
+            return _build_response(
                 status="Success",
-                reconciliation_source="pg_service.challan",
+                source="pg_service.challan",
                 message="Transaction found and verified successfully in challan table.",
             )
 
         # Step 2: Check pg_service.pg_payments by pay_unique_id
+        logger.info(
+            "[reconcile-transaction] Step 2 | Checking pg_service.pg_payments for pay_unique_id=%s",
+            invoice_no,
+        )
         pg_payment = _query_mysql_one(
             """
             SELECT pay_unique_id, transaction_id, amount, created_at, status, client_unique_id
@@ -500,9 +537,17 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
             (invoice_no,),
             database=settings.PG_SERVICE_DB_NAME,
         )
+        logger.info(
+            "[reconcile-transaction] Step 2 result | pg_payment=%s",
+            pg_payment,
+        )
 
         _, application_id = _parse_client_unique_id(
             (pg_payment or {}).get("client_unique_id", "")
+        )
+        logger.info(
+            "[reconcile-transaction] Parsed client_unique_id | application_id=%s",
+            application_id,
         )
 
         if (
@@ -510,17 +555,19 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
             and pg_payment.get("transaction_id")
             and pg_payment.get("transaction_id") != tx_id
         ):
-            return ReconcileTransactionResponse(
-                transaction_id=tx_id,
-                mutation_invoice_no=invoice_no,
+            return _build_response(
                 status="Hold",
-                reconciliation_source="pg_service.pg_payments",
+                source="pg_service.pg_payments",
                 message="Transaction ID mismatch between request and pg_service.pg_payments for this invoice.",
             )
 
         # Step 2.1: PDF parity - check whether this client_unique_id has any success row in pg_payments
         pg_has_success_status = False
         if pg_payment and pg_payment.get("client_unique_id"):
+            logger.info(
+                "[reconcile-transaction] Step 2.1 | Checking success status for client_unique_id=%s",
+                pg_payment.get("client_unique_id"),
+            )
             success_row = _query_mysql_one(
                 """
                 SELECT 1 AS found
@@ -533,11 +580,19 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                 database=settings.PG_SERVICE_DB_NAME,
             )
             pg_has_success_status = bool(success_row)
+            logger.info(
+                "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
+                pg_has_success_status,
+            )
 
         # Step 3: Check divisional DB by application_id
         if pg_payment:
             divisional_payment = None
             if application_id:
+                logger.info(
+                    "[reconcile-transaction] Step 3 | Checking divisional_db.payments for application_id=%s",
+                    application_id,
+                )
                 divisional_payment = _query_mysql_one(
                     """
                     SELECT application_id, transaction_id, amount, request_date, status
@@ -548,6 +603,14 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                     (application_id,),
                     database=settings.DIVISIONAL_DB_NAME,
                 )
+                logger.info(
+                    "[reconcile-transaction] Step 3 result | divisional_payment=%s",
+                    divisional_payment,
+                )
+            else:
+                logger.info(
+                    "[reconcile-transaction] Step 3 skipped | no application_id parsed from client_unique_id"
+                )
 
             amount_ok = divisional_payment and _amount_matches(
                 pg_payment.get("amount"), divisional_payment.get("amount")
@@ -556,17 +619,21 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                 pg_payment.get("created_at"), divisional_payment.get("request_date")
             )
             divisional_status = (divisional_payment or {}).get("status")
+            logger.info(
+                "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
+                bool(amount_ok),
+                bool(date_ok),
+                divisional_status,
+            )
 
             if (
                 divisional_payment
                 and pg_has_success_status
                 and divisional_status in (-1, 3)
             ):
-                return ReconcileTransactionResponse(
-                    transaction_id=tx_id,
-                    mutation_invoice_no=invoice_no,
+                return _build_response(
                     status="Hold",
-                    reconciliation_source="divisional_db.payments",
+                    source="divisional_db.payments",
                     message=(
                         "pg_service indicates success status but divisional payments status requires manual verification "
                         "(PDF rule: status -1 or 3)."
@@ -574,35 +641,41 @@ async def reconcile_transaction_endpoint(request: ReconcileTransactionRequest):
                 )
 
             if divisional_payment and amount_ok and date_ok:
-                return ReconcileTransactionResponse(
-                    transaction_id=tx_id,
-                    mutation_invoice_no=invoice_no,
+                return _build_response(
                     status="Success",
-                    reconciliation_source="divisional_db.payments",
+                    source="divisional_db.payments",
                     message="Transaction verified successfully from divisional database.",
                 )
 
             if divisional_payment:
-                return ReconcileTransactionResponse(
-                    transaction_id=tx_id,
-                    mutation_invoice_no=invoice_no,
+                return _build_response(
                     status="Hold",
-                    reconciliation_source="divisional_db.payments",
+                    source="divisional_db.payments",
                     message="Record found but amount/date verification mismatch between pg_service.pg_payments and divisional payments. Manual review required.",
                 )
 
         # Step 4: Not found / history cross-match
-        _ = _find_in_history(invoice_no)
-        return ReconcileTransactionResponse(
-            transaction_id=tx_id,
-            mutation_invoice_no=invoice_no,
+        logger.info(
+            "[reconcile-transaction] Step 4 | Cross-checking pg_payments_history for invoice_no=%s",
+            invoice_no,
+        )
+        history_found = _find_in_history(invoice_no)
+        logger.info(
+            "[reconcile-transaction] Step 4 result | history_found=%s",
+            history_found,
+        )
+        return _build_response(
             status="Failed",
-            reconciliation_source="not_found",
+            source="not_found",
             message="Transaction record missing in pg_service and divisional db. Cross-matched with pg_payments_history.",
         )
 
     except Exception as e:
-        logger.error(f"Reconciliation endpoint error: {e}")
+        logger.exception(
+            "[reconcile-transaction] Unhandled error | transaction_id=%s | mutation_invoice_no=%s",
+            tx_id,
+            invoice_no,
+        )
         raise HTTPException(status_code=500, detail=str(e))
 
 
