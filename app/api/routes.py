@@ -253,8 +253,38 @@ def _to_complaint_transaction(
     ticket_id = _pick_value(source_fields, common_ticket_aliases)
     tx_id = _pick_value(source_fields, alias["transaction_id"])
     merchant_invoice = _pick_value(source_fields, alias["invoice"])
+    ref_1 = _pick_value(source_fields, ["ref_1", "ref 1", "ref1"])
     amount_text = _pick_value(source_fields, alias["amount"])
     dt = _pick_value(source_fields, alias["date"])
+    payee_mobile_no = _pick_value(
+        source_fields,
+        [
+            "payee mobile_no",
+            "payee mobile no",
+            "payee mobile",
+            "mobile_no",
+            "mobile no",
+            "account_no",
+            "account no",
+            "from",
+        ],
+    )
+    merchant_name = _pick_value(
+        source_fields,
+        ["merchant name", "merchant_name", "biller name", "biller_name"],
+    )
+    merchant_no = _pick_value(
+        source_fields,
+        ["merchant no", "merchant_no", "merchant number", "merchant no."],
+    )
+    reconciled_status = _pick_value(
+        source_fields,
+        ["reconciled status", "reconciled_status", "status"],
+    )
+    claim_type = _pick_value(
+        source_fields,
+        ["claim type", "claim_type", "sub category", "sub_category", "remarks"],
+    )
     amount_val = None
     if amount_text:
         match = re.search(r"\d+(?:\.\d+)?", amount_text.replace(",", ""))
@@ -267,9 +297,15 @@ def _to_complaint_transaction(
     return ComplaintTransactionResponse(
         ticket_id=ticket_id or None,
         transaction_id=tx_id or None,
-        mutation_invoice_no=merchant_invoice or None,
+        mutation_invoice_no=merchant_invoice or ref_1 or None,
         amount=amount_val,
         date=dt or None,
+        payee_mobile_no=payee_mobile_no or None,
+        merchant_name=merchant_name or None,
+        merchant_no=merchant_no or None,
+        ref_1=ref_1 or None,
+        reconciled_status=reconciled_status or None,
+        claim_type=claim_type or None,
     )
 
 
@@ -694,6 +730,12 @@ async def _process_full_pipeline(
                     "date": transaction.date,
                     "status": reconciliation.status,
                     "message": reconciliation.message,
+                    "payee_mobile_no": transaction.payee_mobile_no,
+                    "merchant_name": transaction.merchant_name,
+                    "merchant_no": transaction.merchant_no,
+                    "ref_1": transaction.ref_1 or transaction.mutation_invoice_no,
+                    "reconciled_status": transaction.reconciled_status,
+                    "claim_type": transaction.claim_type,
                 }
             )
 

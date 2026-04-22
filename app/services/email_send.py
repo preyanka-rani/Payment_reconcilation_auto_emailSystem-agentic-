@@ -9,6 +9,7 @@ import logging
 from app.utils.config import get_settings
 from typing import Dict, Optional
 import asyncio
+import html
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -82,9 +83,10 @@ class EmailSendService:
         """
         # Check if this is a multi-transaction feedback (new format)
         transactions = feedback_data.get("transactions", [])
+        gateway = feedback_data.get("gateway", "")
 
         if transactions:
-            return self._build_transactions_table_email(transactions)
+            return self._build_transactions_table_email(transactions, gateway)
 
         # Fall back to single transaction format (legacy)
         decision = feedback_data.get("decision", "UNKNOWN")
@@ -179,17 +181,29 @@ class EmailSendService:
 
         return html_body
 
-    def _build_transactions_table_email(self, transactions: list) -> str:
+    def _build_transactions_table_email(
+        self, transactions: list, gateway: str = ""
+    ) -> str:
         """
-        Build HTML email body with transaction table and feedback column
+        Build complaint-style HTML email with transaction table and feedback column.
 
         Args:
-            transactions: List of transaction dicts with transaction_id, amount, date, status, message
+            transactions: List of transaction dicts
+            gateway: Payment gateway label for fallback claim text
 
         Returns:
             HTML formatted email with transaction table
         """
-        # Build table rows
+        gateway_name = gateway or "payment gateway"
+        fallback_claim_type = (
+            f"Amount deducted from {gateway_name} but payment was not successful"
+        )
+
+        def _safe(value) -> str:
+            if value is None:
+                return ""
+            return html.escape(str(value))
+
         table_rows = ""
         success_count = 0
         failed_count = 0
@@ -197,22 +211,29 @@ class EmailSendService:
         for txn in transactions:
             status = txn.get("status", "Unknown").upper()
             feedback = "Success" if status == "SUCCESS" else "Failed"
-
             if status == "SUCCESS":
                 success_count += 1
-                feedback_color = "#28a745"  # Green
+                feedback_color = "#008a2e"
             else:
                 failed_count += 1
-                feedback_color = "#dc3545"  # Red
+                feedback_color = "#c62828"
+
+            claim_type = txn.get("claim_type") or fallback_claim_type
+            ref_1 = txn.get("ref_1") or txn.get("transaction_id") or ""
+            reconciled_status = txn.get("reconciled_status") or "SUCCESSFUL"
 
             table_rows += f"""
             <tr>
-                <td style="border: 1px solid #ddd; padding: 10px;">{txn.get('transaction_id', 'N/A')}</td>
-                <td style="border: 1px solid #ddd; padding: 10px;">{txn.get('amount', 'N/A')}</td>
-                <td style="border: 1px solid #ddd; padding: 10px;">{txn.get('date', 'N/A')}</td>
-                <td style="border: 1px solid #ddd; padding: 10px;">{txn.get('message', '')}</td>
-                <td style="border: 1px solid #ddd; padding: 10px; font-weight: bold; color: white; background-color: {feedback_color};">
-                    {feedback}
+                <td>{_safe(txn.get('transaction_id') or 'N/A')}</td>
+                <td>{_safe(txn.get('amount') if txn.get('amount') is not None else 'N/A')}</td>
+                <td>{_safe(txn.get('date') or 'N/A')}</td>
+                <td>{_safe(txn.get('payee_mobile_no') or 'N/A')}</td>
+                <td>{_safe(txn.get('merchant_name') or 'E-Namjari')}</td>
+                <td>{_safe(txn.get('merchant_no') or '1704161254')}</td>
+                <td>{_safe(ref_1)}</td>
+                <td>{_safe(reconciled_status)}</td>
+                <td>{_safe(claim_type)}</td>
+                <td style="color: {feedback_color}; font-weight: 700;">{feedback}
                 </td>
             </tr>
             """
@@ -221,54 +242,54 @@ class EmailSendService:
         <html>
         <head>
             <style>
-                body {{ font-family: Arial, sans-serif; line-height: 1.6; }}
-                .container {{ max-width: 900px; margin: 0 auto; padding: 20px; }}
-                .header {{ background-color: #f8f9fa; padding: 20px; border-radius: 5px; margin-bottom: 20px; }}
-                .summary {{ background-color: #e7f3ff; padding: 15px; border-radius: 5px; margin: 20px 0; border-left: 4px solid #2196F3; }}
-                .summary-item {{ display: inline-block; margin-right: 30px; }}
-                .summary-item .label {{ font-weight: bold; color: #333; }}
-                .summary-item .value {{ font-size: 18px; font-weight: bold; margin-top: 5px; }}
-                .success {{ color: #28a745; }}
-                .failed {{ color: #dc3545; }}
-                table {{ width: 100%; border-collapse: collapse; margin: 20px 0; }}
-                th {{ background-color: #f8f9fa; padding: 12px; text-align: left; font-weight: bold; border-bottom: 2px solid #ddd; }}
-                td {{ border: 1px solid #ddd; padding: 10px; }}
-                tr:nth-child(even) {{ background-color: #f9f9f9; }}
-                .footer {{ margin-top: 30px; color: #666; font-size: 12px; border-top: 1px solid #ddd; padding-top: 15px; }}
+                body {{ font-family: Arial, sans-serif; line-height: 1.55; color: #222; }}
+                .container {{ max-width: 1240px; margin: 0 auto; padding: 12px; }}
+                p {{ margin: 8px 0; }}
+                table {{ width: 100%; border-collapse: collapse; margin: 14px 0; }}
+                th {{
+                    background-color: #466f1d;
+                    color: #fff;
+                    border: 1px solid #2f4f14;
+                    padding: 8px;
+                    text-align: center;
+                    font-weight: 700;
+                }}
+                td {{
+                    border: 1px solid #6f6f6f;
+                    padding: 8px;
+                    vertical-align: top;
+                }}
+                .note {{ margin-top: 14px; font-weight: 700; }}
+                .signature {{ margin-top: 20px; }}
+                .signature p {{ margin: 2px 0; }}
             </style>
         </head>
         <body>
             <div class="container">
-                <div class="header">
-                    <h2>Payment Verification Report</h2>
-                    <p>Verification Date: {self._get_current_date()}</p>
-                </div>
-                
-                <p>Dear Valued Client,</p>
-                <p>Your payment complaint has been processed and verified. Below is the detailed report for all transactions:</p>
-                
-                <div class="summary">
-                    <div class="summary-item">
-                        <div class="label">Total Transactions:</div>
-                        <div class="value">{len(transactions)}</div>
-                    </div>
-                    <div class="summary-item">
-                        <div class="label">Successful:</div>
-                        <div class="value success">{success_count}</div>
-                    </div>
-                    <div class="summary-item">
-                        <div class="label">Failed:</div>
-                        <div class="value failed">{failed_count}</div>
-                    </div>
-                </div>
-                
+                <p>Dear Concern,</p>
+                <p>
+                    <strong>For the successful transaction:</strong>
+                    This transaction is successful and applicants are receiving the next service.
+                </p>
+                <p>
+                    <strong>For the failed transaction:</strong>
+                    The applicant also re-paid for this payment with another transaction and generated challan accordingly.
+                    That's why requesting to cancel and refund the transaction amount based on your policy.
+                </p>
+                <p class="note">Please take a look at the data below to identify the successes and failures.</p>
+
                 <table>
                     <thead>
                         <tr>
-                            <th>Transaction ID</th>
-                            <th>Amount</th>
-                            <th>Date</th>
-                            <th>Reason</th>
+                            <th>TXN_ID</th>
+                            <th>TXN Amount</th>
+                            <th>Transaction_Date &amp; Time</th>
+                            <th>Payee Mobile_No</th>
+                            <th>Merchant Name</th>
+                            <th>MERCHANT NO</th>
+                            <th>REF_1</th>
+                            <th>Reconciled Status</th>
+                            <th>Claim Type</th>
                             <th>Feedback</th>
                         </tr>
                     </thead>
@@ -276,20 +297,19 @@ class EmailSendService:
                         {table_rows}
                     </tbody>
                 </table>
-                
-                <div style="background-color: #f8f9fa; padding: 15px; border-radius: 5px; margin: 20px 0;">
-                    <p><strong>Status Explanation:</strong></p>
-                    <ul>
-                        <li><strong>Success:</strong> Transaction has been successfully reconciled with our records.</li>
-                        <li><strong>Failed:</strong> No matching record found in our system or amount mismatch detected.</li>
-                    </ul>
-                </div>
-                
-                <p>If you have any questions or discrepancies, please contact our support team immediately.</p>
-                
-                <div class="footer">
-                    <p>This is an automated email. Please do not reply to this address.</p>
-                    <p>© 2024 Payment Reconciliation System. All rights reserved.</p>
+
+                <div class="signature">
+                    <p><strong>Thanks &amp; Regards:</strong></p>
+                    <p>-------------------------------</p>
+                    <p>Mir Didarul Haque</p>
+                    <p>Senior SQA Engineer</p>
+                    <p>Business Automation Ltd (Pallabi Office)</p>
+                    <p>4-Sujat Nagar, Sujat Mansion, Level 6,</p>
+                    <p>Pallabi, Mirpur 12, Dhaka - 1216.</p>
+                    <p>Mobile: +88 01717 001 851</p>
+                    <p style="margin-top: 12px; color: #666; font-size: 12px;">
+                        This is an automated email generated on {self._get_current_date()}.
+                    </p>
                 </div>
             </div>
         </body>

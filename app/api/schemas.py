@@ -106,6 +106,12 @@ class ComplaintTransactionResponse(BaseModel):
     mutation_invoice_no: Optional[str] = None
     amount: Optional[float] = None
     date: Optional[str] = None
+    payee_mobile_no: Optional[str] = None
+    merchant_name: Optional[str] = None
+    merchant_no: Optional[str] = None
+    ref_1: Optional[str] = None
+    reconciled_status: Optional[str] = None
+    claim_type: Optional[str] = None
 
 
 class ComplaintEmailResponse(BaseModel):
