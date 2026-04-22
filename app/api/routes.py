@@ -657,7 +657,9 @@ async def _process_full_pipeline(
         )
 
         processed_transaction_items: List[FullPipelineTransactionResponse] = []
+        transactions_for_feedback = []  # Collect transactions for feedback email
 
+        # Process all transactions for this email
         for transaction in transactions:
             tx_id = transaction.transaction_id or ""
             invoice_no = transaction.mutation_invoice_no or ""
@@ -670,41 +672,69 @@ async def _process_full_pipeline(
             reconciliation = _reconcile_transaction(tx_id, invoice_no)
             processed_transactions_count += 1
 
+            # Add to processed items
+            processed_item = FullPipelineTransactionResponse(
+                ticket_id=transaction.ticket_id,
+                transaction_id=transaction.transaction_id,
+                mutation_invoice_no=transaction.mutation_invoice_no,
+                amount=transaction.amount,
+                date=transaction.date,
+                status=reconciliation.status,
+                reconciliation_source=reconciliation.reconciliation_source,
+                message=reconciliation.message,
+                feedback_sent=False,  # Will update after email send
+            )
+            processed_transaction_items.append(processed_item)
+
+            # Collect for feedback email table
+            transactions_for_feedback.append(
+                {
+                    "transaction_id": tx_id or invoice_no,
+                    "amount": transaction.amount,
+                    "date": transaction.date,
+                    "status": reconciliation.status,
+                    "message": reconciliation.message,
+                }
+            )
+
+        # Send ONE feedback email for all transactions in this email
+        if transactions_for_feedback:
             feedback_data = {
-                "decision": reconciliation.status.upper(),
-                "reason": reconciliation.message,
-                "transaction_id": tx_id or invoice_no,
-                "amount": transaction.amount,
-                "currency": "INR",
+                "transactions": transactions_for_feedback,
+                "sender": sender,
+                "subject": subject,
+                "gateway": gateway,
             }
-            subject_line = f"Payment Verification Result - {reconciliation.status} - {tx_id or invoice_no}"
+            subject_line = f"Payment Verification Report - {gateway} - {len(transactions_for_feedback)} Transactions"
 
             feedback_sent = await sender_service.send_feedback_email(
                 recipient_email=recipient_email,
                 subject=subject_line,
                 feedback_data=feedback_data,
             )
+
             if feedback_sent:
                 feedback_emails_sent += 1
+                # Mark all transactions as feedback sent
+                for item in processed_transaction_items:
+                    item.feedback_sent = True
+                logger.info(
+                    "[full-pipeline] Feedback email sent | recipient_email=%s | transactions=%s | msg_id=%s",
+                    recipient_email,
+                    len(transactions_for_feedback),
+                    msg_id,
+                )
             else:
                 errors.append(
-                    f"Failed to send feedback email for transaction_id={tx_id or invoice_no}"
+                    f"Failed to send feedback email for email_subject={subject} with {len(transactions_for_feedback)} transactions"
+                )
+                logger.error(
+                    "[full-pipeline] Failed to send feedback email | recipient_email=%s | msg_id=%s",
+                    recipient_email,
+                    msg_id,
                 )
 
-            processed_transaction_items.append(
-                FullPipelineTransactionResponse(
-                    ticket_id=transaction.ticket_id,
-                    transaction_id=transaction.transaction_id,
-                    mutation_invoice_no=transaction.mutation_invoice_no,
-                    amount=transaction.amount,
-                    date=transaction.date,
-                    status=reconciliation.status,
-                    reconciliation_source=reconciliation.reconciliation_source,
-                    message=reconciliation.message,
-                    feedback_sent=feedback_sent,
-                )
-            )
-
+        # Mark email as read after processing all transactions
         if msg_id:
             try:
                 email_service.mark_as_read(msg_id)
