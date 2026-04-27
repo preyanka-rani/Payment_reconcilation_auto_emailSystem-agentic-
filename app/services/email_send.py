@@ -348,3 +348,166 @@ class EmailSendService:
         return loop.run_until_complete(
             self.send_feedback_email(recipient_email, subject, feedback_data)
         )
+
+    # ------------------------------------------------------------------
+    # Mirrored-reply: preserves original email columns, adds Feedback
+    # ------------------------------------------------------------------
+
+    async def send_mirrored_reply(
+        self,
+        recipient_email: str,
+        subject: str,
+        raw_rows: list,
+        feedbacks: list,
+        gateway: str = "",
+        in_reply_to: str = "",
+        references: str = "",
+    ) -> bool:
+        """
+        Send a feedback email that mirrors the original complaint table exactly,
+        adding only a final 'Feedback' column (Success / Failed).
+
+        Sets In-Reply-To and References so the reply appears in the same thread.
+        """
+        try:
+            body_html = self._build_mirrored_body(raw_rows, feedbacks, gateway)
+
+            message = MIMEMultipart("alternative")
+            message["Subject"] = subject
+            message["From"] = f"{self.from_name} <{self.smtp_email}>"
+            message["To"] = recipient_email
+            if in_reply_to:
+                message["In-Reply-To"] = in_reply_to
+                message["References"] = references or in_reply_to
+
+            message.attach(MIMEText(body_html, "html"))
+
+            async with aiosmtplib.SMTP(
+                hostname=self.smtp_server, port=self.smtp_port
+            ) as smtp:
+                await smtp.login(self.smtp_email, self.smtp_password)
+                await smtp.send_message(message)
+
+            logger.info(
+                "Mirrored reply sent | to=%s | rows=%s | in_reply_to=%s",
+                recipient_email,
+                len(raw_rows),
+                in_reply_to,
+            )
+            return True
+
+        except Exception as e:
+            logger.error("Error sending mirrored reply: %s", e)
+            return False
+
+    def send_mirrored_reply_sync(
+        self,
+        recipient_email: str,
+        subject: str,
+        raw_rows: list,
+        feedbacks: list,
+        gateway: str = "",
+        in_reply_to: str = "",
+        references: str = "",
+    ) -> bool:
+        """Synchronous wrapper for send_mirrored_reply."""
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
+        return loop.run_until_complete(
+            self.send_mirrored_reply(
+                recipient_email, subject, raw_rows, feedbacks,
+                gateway, in_reply_to, references,
+            )
+        )
+
+    def _build_mirrored_body(
+        self, raw_rows: list, feedbacks: list, gateway: str = ""
+    ) -> str:
+        """
+        Build HTML that mirrors the original complaint table column-for-column,
+        then appends a colour-coded 'Feedback' column.
+        """
+        if not raw_rows:
+            return "<p>No transactions to report.</p>"
+
+        headers = list(raw_rows[0].keys())
+        feedback_col = "Feedback"
+
+        # Build <th> row
+        th_cells = "".join(
+            f"<th>{html.escape(h)}</th>" for h in headers
+        )
+        th_cells += f"<th>{feedback_col}</th>"
+
+        # Build <tr> rows
+        tbody_html = ""
+        for i, row in enumerate(raw_rows):
+            status = feedbacks[i] if i < len(feedbacks) else "Failed"
+            color = "#008a2e" if status.lower() == "success" else "#c62828"
+            td_cells = "".join(
+                f"<td>{html.escape(str(row.get(h, '')))}</td>"
+                for h in headers
+            )
+            td_cells += (
+                f'<td style="color:{color};font-weight:700;">'
+                f"{html.escape(status)}</td>"
+            )
+            tbody_html += f"<tr>{td_cells}</tr>\n"
+
+        current_date = self._get_current_date()
+        return f"""
+<html>
+<head>
+  <style>
+    body {{ font-family: Arial, sans-serif; line-height: 1.55; color: #222; }}
+    .container {{ max-width: 1400px; margin: 0 auto; padding: 12px; }}
+    p {{ margin: 8px 0; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 14px 0; }}
+    th {{
+      background-color: #466f1d; color: #fff;
+      border: 1px solid #2f4f14; padding: 8px;
+      text-align: center; font-weight: 700; white-space: nowrap;
+    }}
+    td {{ border: 1px solid #6f6f6f; padding: 8px; vertical-align: top; }}
+    .note {{ margin-top: 14px; font-weight: 700; }}
+    .signature p {{ margin: 2px 0; }}
+  </style>
+</head>
+<body>
+<div class="container">
+  <p>Dear Concern,</p>
+  <p><strong>For the successful transaction:</strong>
+     This transaction is successful and applicants are receiving the next service.</p>
+  <p><strong>For the failed transaction:</strong>
+     The applicant also re-paid for this payment with another transaction and generated
+     challan accordingly. That&apos;s why requesting to cancel and refund the transaction
+     amount based on your policy.</p>
+  <p class="note">Please take a look at the data below to identify the successes and failures.</p>
+
+  <table>
+    <thead><tr>{th_cells}</tr></thead>
+    <tbody>{tbody_html}</tbody>
+  </table>
+
+  <div class="signature">
+    <p><strong>Thanks &amp; Regards:</strong></p>
+    <p>-------------------------------</p>
+    <p>Mir Didarul Haque</p>
+    <p>Senior SQA Engineer</p>
+    <p>Business Automation Ltd (Pallabi Office)</p>
+    <p>4-Sujat Nagar, Sujat Mansion, Level 6,</p>
+    <p>Pallabi, Mirpur 12, Dhaka - 1216.</p>
+    <p>Mobile: +88 01717 001 851</p>
+    <p style="margin-top:12px;color:#666;font-size:12px;">
+      This is an automated email generated on {current_date}.
+    </p>
+  </div>
+</div>
+</body>
+</html>
+"""
+

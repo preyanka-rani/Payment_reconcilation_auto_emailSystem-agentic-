@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     DIVISIONAL_DB_USER: Optional[str] = None
     DIVISIONAL_DB_PASSWORD: Optional[str] = None
 
+    # Cluster 2: Barishal, Chottogram, Khulna, Mymensingh (172.16.46.169)
+    CLUSTER2_DB_HOST: Optional[str] = None
+    CLUSTER2_DB_PORT: Optional[int] = None
+    CLUSTER2_DB_USER: Optional[str] = None
+    CLUSTER2_DB_PASSWORD: Optional[str] = None
+
     DB_SQLITE_PATH: str = "payment_reconciliation.db"
 
     # Groq API

@@ -128,8 +128,11 @@ class EmailIngestService:
 
     def _message_to_dict(self, msg) -> Dict:
         """Convert imap-tools message object to API dict format."""
+        # Extract Message-ID header for reply threading
+        raw_msg_id = msg.headers.get("message-id", [""])[0].strip()
         email_data = {
             "msg_id": str(msg.uid),
+            "message_id": raw_msg_id,   # e.g. <abc123@mail.gmail.com>
             "from": msg.from_,
             "to": msg.to,
             "subject": msg.subject,

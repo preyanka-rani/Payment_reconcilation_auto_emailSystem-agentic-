@@ -52,6 +52,35 @@ MUTATION_KEYWORDS = [
     "bill information not updated",
 ]
 
+# Division ID → MySQL database name mapping (from client_unique_id field)
+# Names must match the actual database names on the MySQL servers.
+DIVISION_DB_MAP: dict[str, str] = {
+    "1": "mutation_barisal",      # Cluster 2 (172.16.46.169)
+    "2": "mutation_chottogram",   # Cluster 2 (172.16.46.169)
+    "3": "mutation_dhaka",        # Cluster 1 (172.16.46.165)
+    "4": "mutation_khulna",       # Cluster 2 (172.16.46.169)
+    "5": "mutation_rajshahi",     # Cluster 1 (172.16.46.165)
+    "6": "mutation_rangpur",      # Cluster 1 (172.16.46.165)
+    "7": "mutation_sylhet",       # Cluster 1 (172.16.46.165)
+    "8": "mutation_mymensingh",   # Cluster 2 (172.16.46.169)
+}
+
+# Databases that live on Cluster 2 (172.16.46.169)
+CLUSTER2_DIVISIONAL_DBS: set[str] = {
+    "mutation_barisal",
+    "mutation_chottogram",
+    "mutation_khulna",
+    "mutation_mymensingh",
+}
+
+
+def _get_divisional_db_name(division_id: str | None) -> str:
+    """Return the MySQL database name for a given division_id string."""
+    if division_id and division_id in DIVISION_DB_MAP:
+        return DIVISION_DB_MAP[division_id]
+    # Fallback to whatever is configured in .env
+    return settings.DIVISIONAL_DB_NAME
+
 
 def _clean_html_cell(raw: str) -> str:
     no_tags = re.sub(r"<[^>]+>", " ", raw)
@@ -74,59 +103,92 @@ def _canonical_key(text: str) -> str:
 
 
 def _extract_rows_from_html_table(body: str) -> List[Dict[str, str]]:
-    rows = []
-    tr_matches = re.findall(
-        r"<tr[^>]*>(.*?)</tr>", body, flags=re.IGNORECASE | re.DOTALL
+    """
+    Extract all data rows from any HTML table in the email body that looks like
+    a payment complaint table.
+
+    Supports forwarded emails (multiple tables) and all gateways:
+    - Nagad  : TXN_ID, TXN_Amount, ...
+    - bKash  : TransactionID, Transaction Amount, ...
+    - Upay   : Trx ID, Merchant Trx ID, From Wallet, ...
+    - Ekpay  : Transaction ID, Merchant Trx ID, ...
+    """
+    # Keywords that identify a payment table header
+    HEADER_KEYWORDS = (
+        "txn", "transaction", "trx", "wallet", "merchant", "ticket", "amount",
     )
-    if not tr_matches:
-        return rows
 
-    table_rows = []
-    for tr in tr_matches:
-        cells = re.findall(
-            r"<t[dh][^>]*>(.*?)</t[dh]>", tr, flags=re.IGNORECASE | re.DOTALL
+    def _is_payment_header(cells: List[str]) -> bool:
+        joined = " ".join(_normalize_header(c) for c in cells)
+        return any(kw in joined for kw in HEADER_KEYWORDS)
+
+    # Collect ALL <table>...</table> blocks first; fall back to all <tr> if none
+    table_blocks = re.findall(
+        r"<table[^>]*>.*?</table>", body, flags=re.IGNORECASE | re.DOTALL
+    )
+    if not table_blocks:
+        table_blocks = [body]  # treat whole body as one block
+
+    all_rows: List[Dict[str, str]] = []
+
+    for block in table_blocks:
+        tr_matches = re.findall(
+            r"<tr[^>]*>(.*?)</tr>", block, flags=re.IGNORECASE | re.DOTALL
         )
-        cleaned = [_clean_html_cell(c) for c in cells]
-        cleaned = [c for c in cleaned if c]
-        if cleaned:
-            table_rows.append(cleaned)
-
-    if len(table_rows) < 2:
-        return rows
-
-    headers = table_rows[0]
-    header_line = " ".join(_normalize_header(h) for h in headers)
-    if "txn" not in header_line and "transaction" not in header_line:
-        # Some emails may include text rows before the actual header
-        for idx, candidate in enumerate(table_rows):
-            line = " ".join(_normalize_header(h) for h in candidate)
-            if "txn" in line or "transaction" in line:
-                headers = candidate
-                table_rows = table_rows[idx + 1 :]
-                break
-        else:
-            return rows
-    else:
-        table_rows = table_rows[1:]
-
-    for row in table_rows:
-        if len(row) < 2:
+        if not tr_matches:
             continue
-        mapped = {}
-        for i, value in enumerate(row):
-            key = headers[i] if i < len(headers) else f"col_{i + 1}"
-            mapped[key] = value
-        rows.append(mapped)
-    return rows
+
+        table_rows = []
+        for tr in tr_matches:
+            cells = re.findall(
+                r"<t[dh][^>]*>(.*?)</t[dh]>", tr, flags=re.IGNORECASE | re.DOTALL
+            )
+            cleaned = [_clean_html_cell(c) for c in cells]
+            cleaned = [c for c in cleaned if c]
+            if cleaned:
+                table_rows.append(cleaned)
+
+        if len(table_rows) < 2:
+            continue
+
+        # Find the first row that looks like a payment header
+        header_idx = None
+        for idx, candidate in enumerate(table_rows):
+            if _is_payment_header(candidate):
+                header_idx = idx
+                break
+
+        if header_idx is None:
+            continue  # this table has no recognisable payment header
+
+        headers = table_rows[header_idx]
+        data_rows = table_rows[header_idx + 1:]
+
+        for row in data_rows:
+            if len(row) < 2:
+                continue
+            mapped = {}
+            for i, value in enumerate(row):
+                key = headers[i] if i < len(headers) else f"col_{i + 1}"
+                mapped[key] = value
+            all_rows.append(mapped)
+
+    return all_rows
 
 
 def _pick_value(source_fields: Dict[str, str], aliases: List[str]) -> str:
+    """
+    Find a value in source_fields by matching column headers against aliases.
+
+    Matching rule: alias must be a substring of the normalized column header
+    (i.e. alias in key_norm). We intentionally do NOT use key_norm in alias,
+    because that causes false positives — e.g. 'trxid' matching the alias
+    'merchanttrxid', which is a completely different column.
+    """
     alias_keys = [_canonical_key(a) for a in aliases]
     for key, value in source_fields.items():
         key_norm = _canonical_key(key)
-        if any(
-            alias and (alias in key_norm or key_norm in alias) for alias in alias_keys
-        ):
+        if any(alias and alias in key_norm for alias in alias_keys):
             return value
     return ""
 
@@ -195,19 +257,21 @@ def _to_complaint_transaction(
             "amount": ["txn_amount", "txn amount", "transaction amount", "amount"],
         },
         "upay": {
+            # Upay columns: Trx ID | Merchant Trx ID | ...
+            # Trx ID        = Upay's own transaction reference → transaction_id
+            # Merchant Trx ID = pg_service pay_unique_id → invoice/pay_unique_id
             "transaction_id": [
+                "trx id",       # matches 'Trx ID' exactly
                 "txn id",
                 "transaction id",
-                "merchant trx id",
-                "merchant tr xid",
             ],
             "invoice": [
-                "merchant trx id",
-                "merchant transaction id",
+                "merchant trx id",          # matches 'Merchant Trx ID'
                 "merchant trxid",
+                "merchant transaction id",
                 "merchant invoice number",
             ],
-            "date": ["date", "transaction date", "transaction date and time"],
+            "date": ["completed at", "date", "transaction date", "transaction date and time"],
             "amount": ["amount", "txn amount", "transaction amount"],
         },
         "ekpay": {
@@ -314,24 +378,57 @@ def _find_keyword_hits(text: str) -> List[str]:
     return [kw for kw in MUTATION_KEYWORDS if kw in text_norm]
 
 
+def _get_divisional_cluster_params(db_name: str) -> tuple:
+    """
+    Return (host, port, user, password) for a divisional database.
+
+    Cluster 1 (172.16.46.165): Dhaka, Rajshahi, Rangpur, Sylhet
+    Cluster 2 (172.16.46.169): Barisal, Chottogram, Khulna, Mymensingh
+    """
+    if db_name in CLUSTER2_DIVISIONAL_DBS:
+        return (
+            settings.CLUSTER2_DB_HOST or settings.DIVISIONAL_DB_HOST or settings.DB_HOST,
+            int(settings.CLUSTER2_DB_PORT or settings.DIVISIONAL_DB_PORT or settings.DB_PORT),
+            settings.CLUSTER2_DB_USER or settings.DIVISIONAL_DB_USER or settings.DB_USER,
+            settings.CLUSTER2_DB_PASSWORD or settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD,
+        )
+    # Default: Cluster 1
+    return (
+        settings.DIVISIONAL_DB_HOST or settings.DB_HOST,
+        int(settings.DIVISIONAL_DB_PORT or settings.DB_PORT),
+        settings.DIVISIONAL_DB_USER or settings.DB_USER,
+        settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD,
+    )
+
+
 def _query_mysql_one(
     query: str, params: tuple = (), database: str | None = None
 ) -> Dict | None:
+    """
+    Execute a single-row SELECT against the appropriate MySQL cluster.
+
+    Routing:
+      - pg_service        → PG_SERVICE_DB_* credentials
+      - mutation_*        → Cluster 1 or Cluster 2 depending on CLUSTER2_DIVISIONAL_DBS
+      - anything else     → default DB_* credentials
+    """
     if database == settings.PG_SERVICE_DB_NAME:
         host = settings.PG_SERVICE_DB_HOST or settings.DB_HOST
-        port = settings.PG_SERVICE_DB_PORT or settings.DB_PORT
+        port = int(settings.PG_SERVICE_DB_PORT or settings.DB_PORT)
         user = settings.PG_SERVICE_DB_USER or settings.DB_USER
         password = settings.PG_SERVICE_DB_PASSWORD or settings.DB_PASSWORD
-    elif database == settings.DIVISIONAL_DB_NAME:
-        host = settings.DIVISIONAL_DB_HOST or settings.DB_HOST
-        port = settings.DIVISIONAL_DB_PORT or settings.DB_PORT
-        user = settings.DIVISIONAL_DB_USER or settings.DB_USER
-        password = settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD
+    elif database and database.startswith("mutation_"):
+        # Any divisional database — route to the correct cluster
+        host, port, user, password = _get_divisional_cluster_params(database)
     else:
         host = settings.DB_HOST
         port = settings.DB_PORT
         user = settings.DB_USER
         password = settings.DB_PASSWORD
+
+    logger.debug(
+        "[mysql] Connecting | host=%s | port=%s | db=%s", host, port, database
+    )
 
     conn = mysql.connector.connect(
         host=host,
@@ -351,13 +448,22 @@ def _query_mysql_one(
         conn.close()
 
 
-def _parse_client_unique_id(client_unique_id: str) -> tuple[str | None, str | None]:
+def _parse_client_unique_id(
+    client_unique_id: str,
+) -> tuple[str | None, str | None, str]:
+    """
+    Parse client_unique_id in format {sys}#{division_id}#{application_id}#{pay_id}
+    Returns (division_id, application_id, divisional_db_name).
+    """
     if not client_unique_id:
-        return None, None
+        return None, None, settings.DIVISIONAL_DB_NAME
     parts = client_unique_id.split("#")
     if len(parts) < 3:
-        return None, None
-    return parts[1], parts[2]
+        return None, None, settings.DIVISIONAL_DB_NAME
+    division_id = parts[1]
+    application_id = parts[2]
+    db_name = _get_divisional_db_name(division_id)
+    return division_id, application_id, db_name
 
 
 def _to_float(value) -> float | None:
@@ -437,22 +543,30 @@ def _find_in_history(invoice_no: str) -> bool:
 
 def _extract_transaction_items(
     email_data: Dict,
-) -> tuple[str, str, str, List[ComplaintTransactionResponse]]:
+) -> tuple[str, str, str, List[ComplaintTransactionResponse], List[Dict[str, str]]]:
+    """
+    Returns (sender, subject, gateway, tx_rows, raw_rows) where raw_rows preserves
+    the original column names from the email's HTML table (1-to-1 with tx_rows).
+    """
     subject = email_data.get("subject", "") or ""
     body = email_data.get("body", "") or ""
     raw_from = email_data.get("from", "") or ""
     sender = _extract_email_address(raw_from)
     gateway = _detect_gateway(sender, subject, body)
     rows = _extract_rows_from_html_table(body)
-    tx_rows = [_to_complaint_transaction(row, gateway) for row in rows]
-    tx_rows = [
-        transaction
-        for transaction in tx_rows
-        if transaction.transaction_id
-        or transaction.mutation_invoice_no
-        or transaction.amount is not None
+    pairs = [(row, _to_complaint_transaction(row, gateway)) for row in rows]
+    # Keep only pairs that have at least one recognisable field
+    valid_pairs = [
+        (raw, tx)
+        for raw, tx in pairs
+        if tx.transaction_id or tx.mutation_invoice_no or tx.amount is not None
     ]
-    return sender, subject, gateway, tx_rows
+    if valid_pairs:
+        raw_rows = [p[0] for p in valid_pairs]
+        tx_rows = [p[1] for p in valid_pairs]
+    else:
+        raw_rows, tx_rows = [], []
+    return sender, subject, gateway, tx_rows, raw_rows
 
 
 def _reconcile_transaction(
@@ -535,12 +649,14 @@ def _reconcile_transaction(
         pg_payment,
     )
 
-    _, application_id = _parse_client_unique_id(
+    division_id, application_id, divisional_db_name = _parse_client_unique_id(
         (pg_payment or {}).get("client_unique_id", "")
     )
     logger.info(
-        "[reconcile-transaction] Parsed client_unique_id | application_id=%s",
+        "[reconcile-transaction] Parsed client_unique_id | division_id=%s | application_id=%s | db=%s",
+        division_id,
         application_id,
+        divisional_db_name,
     )
 
     if (
@@ -592,7 +708,7 @@ def _reconcile_transaction(
                 LIMIT 1
                 """,
                 (application_id,),
-                database=settings.DIVISIONAL_DB_NAME,
+                database=divisional_db_name,
             )
             logger.info(
                 "[reconcile-transaction] Step 3 result | divisional_payment=%s",
@@ -664,6 +780,14 @@ def _reconcile_transaction(
 async def _process_full_pipeline(
     recipient_email: str, limit: int
 ) -> FullPipelineResponse:
+    """
+    End-to-end pipeline:
+    1. Fetch unread emails via IMAP
+    2. For each email, extract original complaint table rows
+    3. Reconcile every transaction against pg_service + the correct divisional DB
+    4. Reply IN THE SAME THREAD using the original column format + Feedback column
+    5. Mark email as read
+    """
     logger.info(
         "[full-pipeline] Starting | recipient_email=%s | limit=%s",
         recipient_email,
@@ -681,110 +805,86 @@ async def _process_full_pipeline(
 
     for mail in unread_emails:
         msg_id = mail.get("msg_id")
-        sender, subject, gateway, transactions = _extract_transaction_items(mail)
+        original_message_id = mail.get("message_id", "")  # RFC-2822 Message-ID for threading
+        sender, subject, gateway, transactions, raw_rows = _extract_transaction_items(mail)
 
         logger.info(
-            "[full-pipeline] Email loaded | msg_id=%s | sender=%s | subject=%s | gateway=%s | transactions=%s",
-            msg_id,
-            sender,
-            subject,
-            gateway,
-            len(transactions),
+            "[full-pipeline] Email | msg_id=%s | sender=%s | gateway=%s | transactions=%s",
+            msg_id, sender, gateway, len(transactions),
         )
 
         processed_transaction_items: List[FullPipelineTransactionResponse] = []
-        transactions_for_feedback = []  # Collect transactions for feedback email
+        feedbacks: List[str] = []   # parallel list of "Success"/"Failed" per raw_row
 
-        # Process all transactions for this email
         for transaction in transactions:
             tx_id = transaction.transaction_id or ""
             invoice_no = transaction.mutation_invoice_no or ""
+
             logger.info(
-                "[full-pipeline] Processing transaction | transaction_id=%s | mutation_invoice_no=%s",
-                tx_id,
-                invoice_no,
+                "[full-pipeline] Reconciling | tx_id=%s | invoice_no=%s",
+                tx_id, invoice_no,
             )
 
             reconciliation = _reconcile_transaction(tx_id, invoice_no)
             processed_transactions_count += 1
+            feedback_label = "Success" if reconciliation.status == "Success" else "Failed"
+            feedbacks.append(feedback_label)
 
-            # Add to processed items
-            processed_item = FullPipelineTransactionResponse(
-                ticket_id=transaction.ticket_id,
-                transaction_id=transaction.transaction_id,
-                mutation_invoice_no=transaction.mutation_invoice_no,
-                amount=transaction.amount,
-                date=transaction.date,
-                status=reconciliation.status,
-                reconciliation_source=reconciliation.reconciliation_source,
-                message=reconciliation.message,
-                feedback_sent=False,  # Will update after email send
-            )
-            processed_transaction_items.append(processed_item)
-
-            # Collect for feedback email table
-            transactions_for_feedback.append(
-                {
-                    "transaction_id": tx_id or invoice_no,
-                    "amount": transaction.amount,
-                    "date": transaction.date,
-                    "status": reconciliation.status,
-                    "message": reconciliation.message,
-                    "payee_mobile_no": transaction.payee_mobile_no,
-                    "merchant_name": transaction.merchant_name,
-                    "merchant_no": transaction.merchant_no,
-                    "ref_1": transaction.ref_1 or transaction.mutation_invoice_no,
-                    "reconciled_status": transaction.reconciled_status,
-                    "claim_type": transaction.claim_type,
-                }
+            processed_transaction_items.append(
+                FullPipelineTransactionResponse(
+                    ticket_id=transaction.ticket_id,
+                    transaction_id=transaction.transaction_id,
+                    mutation_invoice_no=transaction.mutation_invoice_no,
+                    amount=transaction.amount,
+                    date=transaction.date,
+                    status=reconciliation.status,
+                    reconciliation_source=reconciliation.reconciliation_source,
+                    message=reconciliation.message,
+                    feedback_sent=False,
+                )
             )
 
-        # Send ONE feedback email for all transactions in this email
-        if transactions_for_feedback:
-            feedback_data = {
-                "transactions": transactions_for_feedback,
-                "sender": sender,
-                "subject": subject,
-                "gateway": gateway,
-            }
-            subject_line = f"Payment Verification Report - {gateway} - {len(transactions_for_feedback)} Transactions"
-
-            feedback_sent = await sender_service.send_feedback_email(
-                recipient_email=recipient_email,
-                subject=subject_line,
-                feedback_data=feedback_data,
+        # --- Send ONE mirrored reply for all transactions in this email ---
+        if raw_rows:
+            # Reply subject: prepend "Re: " if not already there
+            reply_subject = (
+                subject if subject.lower().startswith("re:") else f"Re: {subject}"
+            )
+            feedback_sent = await sender_service.send_mirrored_reply(
+                recipient_email=sender,          # reply to the complaint sender
+                subject=reply_subject,
+                raw_rows=raw_rows,
+                feedbacks=feedbacks,
+                gateway=gateway,
+                in_reply_to=original_message_id,
+                references=original_message_id,
             )
 
             if feedback_sent:
                 feedback_emails_sent += 1
-                # Mark all transactions as feedback sent
                 for item in processed_transaction_items:
                     item.feedback_sent = True
                 logger.info(
-                    "[full-pipeline] Feedback email sent | recipient_email=%s | transactions=%s | msg_id=%s",
-                    recipient_email,
-                    len(transactions_for_feedback),
-                    msg_id,
+                    "[full-pipeline] Reply sent | to=%s | rows=%s | msg_id=%s",
+                    sender, len(raw_rows), msg_id,
                 )
             else:
                 errors.append(
-                    f"Failed to send feedback email for email_subject={subject} with {len(transactions_for_feedback)} transactions"
+                    f"Failed to send reply for subject='{subject}' ({len(raw_rows)} rows)"
                 )
                 logger.error(
-                    "[full-pipeline] Failed to send feedback email | recipient_email=%s | msg_id=%s",
-                    recipient_email,
-                    msg_id,
+                    "[full-pipeline] Reply FAILED | to=%s | msg_id=%s", sender, msg_id
                 )
 
-        # Mark email as read after processing all transactions
+        # Mark email as read after processing
         if msg_id:
             try:
                 email_service.mark_as_read(msg_id)
-                logger.info("[full-pipeline] Marked email as read | msg_id=%s", msg_id)
+                logger.info("[full-pipeline] Marked as read | msg_id=%s", msg_id)
             except Exception as exc:
-                error_message = f"Failed to mark email {msg_id} as read: {exc}"
-                errors.append(error_message)
-                logger.exception("[full-pipeline] %s", error_message)
+                err_msg = f"Failed to mark email {msg_id} as read: {exc}"
+                errors.append(err_msg)
+                logger.exception("[full-pipeline] %s", err_msg)
 
         processed_emails.append(
             FullPipelineEmailResponse(
@@ -806,13 +906,18 @@ async def _process_full_pipeline(
         errors=errors,
     )
     logger.info(
-        "[full-pipeline] Completed | fetched_emails=%s | processed_transactions=%s | feedback_sent=%s | errors=%s",
+        "[full-pipeline] Done | emails=%s | txns=%s | replies_sent=%s | errors=%s",
         response.fetched_emails_count,
         response.processed_transactions_count,
         response.feedback_emails_sent,
         len(response.errors),
     )
     return response
+
+
+
+
+
 
 
 @router.get("/email/unread-complaints", response_model=UnreadComplaintFetchResponse)
