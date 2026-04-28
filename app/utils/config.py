@@ -11,34 +11,25 @@ import os
 class Settings(BaseSettings):
     """Application settings loaded from .env"""
 
-    # Database
-    DB_ENGINE: str = "mysql"  # mysql | sqlite
-    DB_HOST: str = "localhost"
-    DB_PORT: int = 3306
-    DB_USER: str = "root"
-    DB_PASSWORD: str = ""
-    DB_NAME: str = "payment_reconciliation"
+    # pg_service database (172.16.46.174)
     PG_SERVICE_DB_NAME: str = "pg_service"
-    DIVISIONAL_DB_NAME: str = "mutation_sylhet"
-
-    # Optional dedicated credentials per database (fallbacks to DB_* above)
     PG_SERVICE_DB_HOST: Optional[str] = None
     PG_SERVICE_DB_PORT: Optional[int] = None
     PG_SERVICE_DB_USER: Optional[str] = None
     PG_SERVICE_DB_PASSWORD: Optional[str] = None
 
+    # Cluster 1: Dhaka, Rajshahi, Rangpur, Sylhet (172.16.46.165)
+    DIVISIONAL_DB_NAME: str = "mutation_rangpur"  # fallback only
     DIVISIONAL_DB_HOST: Optional[str] = None
     DIVISIONAL_DB_PORT: Optional[int] = None
     DIVISIONAL_DB_USER: Optional[str] = None
     DIVISIONAL_DB_PASSWORD: Optional[str] = None
 
-    # Cluster 2: Barishal, Chottogram, Khulna, Mymensingh (172.16.46.169)
+    # Cluster 2: Barisal, Chottogram, Khulna, Mymensingh (172.16.46.169)
     CLUSTER2_DB_HOST: Optional[str] = None
     CLUSTER2_DB_PORT: Optional[int] = None
     CLUSTER2_DB_USER: Optional[str] = None
     CLUSTER2_DB_PASSWORD: Optional[str] = None
-
-    DB_SQLITE_PATH: str = "payment_reconciliation.db"
 
     # Groq API
     GROQ_API_KEY: str = ""

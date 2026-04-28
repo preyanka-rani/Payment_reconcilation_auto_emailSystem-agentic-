@@ -387,17 +387,17 @@ def _get_divisional_cluster_params(db_name: str) -> tuple:
     """
     if db_name in CLUSTER2_DIVISIONAL_DBS:
         return (
-            settings.CLUSTER2_DB_HOST or settings.DIVISIONAL_DB_HOST or settings.DB_HOST,
-            int(settings.CLUSTER2_DB_PORT or settings.DIVISIONAL_DB_PORT or settings.DB_PORT),
-            settings.CLUSTER2_DB_USER or settings.DIVISIONAL_DB_USER or settings.DB_USER,
-            settings.CLUSTER2_DB_PASSWORD or settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD,
+            settings.CLUSTER2_DB_HOST,
+            int(settings.CLUSTER2_DB_PORT or 3306),
+            settings.CLUSTER2_DB_USER,
+            settings.CLUSTER2_DB_PASSWORD,
         )
     # Default: Cluster 1
     return (
-        settings.DIVISIONAL_DB_HOST or settings.DB_HOST,
-        int(settings.DIVISIONAL_DB_PORT or settings.DB_PORT),
-        settings.DIVISIONAL_DB_USER or settings.DB_USER,
-        settings.DIVISIONAL_DB_PASSWORD or settings.DB_PASSWORD,
+        settings.DIVISIONAL_DB_HOST,
+        int(settings.DIVISIONAL_DB_PORT or 3306),
+        settings.DIVISIONAL_DB_USER,
+        settings.DIVISIONAL_DB_PASSWORD,
     )
 
 
@@ -408,23 +408,18 @@ def _query_mysql_one(
     Execute a single-row SELECT against the appropriate MySQL cluster.
 
     Routing:
-      - pg_service        → PG_SERVICE_DB_* credentials
-      - mutation_*        → Cluster 1 or Cluster 2 depending on CLUSTER2_DIVISIONAL_DBS
-      - anything else     → default DB_* credentials
+      - pg_service   → PG_SERVICE_DB_* credentials (172.16.46.174)
+      - mutation_*   → Cluster 1 or Cluster 2 based on CLUSTER2_DIVISIONAL_DBS
     """
     if database == settings.PG_SERVICE_DB_NAME:
-        host = settings.PG_SERVICE_DB_HOST or settings.DB_HOST
-        port = int(settings.PG_SERVICE_DB_PORT or settings.DB_PORT)
-        user = settings.PG_SERVICE_DB_USER or settings.DB_USER
-        password = settings.PG_SERVICE_DB_PASSWORD or settings.DB_PASSWORD
+        host = settings.PG_SERVICE_DB_HOST
+        port = int(settings.PG_SERVICE_DB_PORT or 3306)
+        user = settings.PG_SERVICE_DB_USER
+        password = settings.PG_SERVICE_DB_PASSWORD
     elif database and database.startswith("mutation_"):
-        # Any divisional database — route to the correct cluster
         host, port, user, password = _get_divisional_cluster_params(database)
     else:
-        host = settings.DB_HOST
-        port = settings.DB_PORT
-        user = settings.DB_USER
-        password = settings.DB_PASSWORD
+        raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
 
     logger.debug(
         "[mysql] Connecting | host=%s | port=%s | db=%s", host, port, database
@@ -572,7 +567,24 @@ def _extract_transaction_items(
 def _reconcile_transaction(
     transaction_id: str, mutation_invoice_no: str
 ) -> ReconcileTransactionResponse:
-    """Run the transaction reconciliation rules and return the final decision."""
+    """Run the transaction reconciliation rules and return the final decision.
+
+    Strictly follows the Payment Reconciliation Process PDF:
+      Step 1 : Check pg_service.challan (trns_req_id) → Success if found
+      Step 2 : Check pg_service.pg_payments (pay_unique_id)
+                  - Not found         → Step 4 (history), always Failed
+                  - Found, status != 1 → Failed
+                  - Found, status = 1  → Step 3
+      Step 3 : Check divisional DB payments (application_id)
+                  - Not found                      → Hold + manual review note
+                  - Found, status -1 / 3           → Hold + manual review note
+                  - Found, Amount+Date match        → Success
+                  - Found, Amount/Date mismatch     → Hold + manual review note
+      Step 4 : (fallback) Check pg_payments_history → always Failed
+
+    Hold is used ONLY when human review is needed. All Hold remarks end with
+    "Requires manual review."
+    """
     tx_id = transaction_id
     invoice_no = mutation_invoice_no
 
@@ -582,18 +594,22 @@ def _reconcile_transaction(
         invoice_no,
     )
 
+    # Accumulates each checked step for the System Remarks trail
+    trail: list[str] = []
+
     def _build_response(
         status: str,
         source: str,
-        message: str,
+        trail_steps: list[str],
+        manual_review: bool = False,
     ) -> ReconcileTransactionResponse:
+        steps = list(trail_steps)
+        if manual_review:
+            steps.append("Requires manual review.")
+        message = " -> ".join(steps)   # ASCII arrow avoids Windows cp1252 issues
         logger.info(
-            "[reconcile-transaction] Final decision | transaction_id=%s | mutation_invoice_no=%s | status=%s | source=%s | message=%s",
-            tx_id,
-            invoice_no,
-            status,
-            source,
-            message,
+            "[reconcile-transaction] Final decision | transaction_id=%s | status=%s | remarks=%s",
+            tx_id, status, message,
         )
         return ReconcileTransactionResponse(
             transaction_id=tx_id,
@@ -603,6 +619,7 @@ def _reconcile_transaction(
             message=message,
         )
 
+    # ── Step 1: pg_service.challan ─────────────────────────────────────
     logger.info(
         "[reconcile-transaction] Step 1 | Checking pg_service.challan for trns_req_id=%s",
         tx_id,
@@ -624,12 +641,12 @@ def _reconcile_transaction(
     )
 
     if challan_row:
-        return _build_response(
-            status="Success",
-            source="pg_service.challan",
-            message="Transaction found and verified successfully in challan table.",
-        )
+        trail.append("Found and verified directly in pg_service.challan")
+        return _build_response(status="Success", source="pg_service.challan", trail_steps=trail)
 
+    trail.append("Not in pg_service.challan")
+
+    # ── Step 2: pg_service.pg_payments ────────────────────────────────
     logger.info(
         "[reconcile-transaction] Step 2 | Checking pg_service.pg_payments for pay_unique_id=%s",
         invoice_no,
@@ -644,136 +661,152 @@ def _reconcile_transaction(
         (invoice_no,),
         database=settings.PG_SERVICE_DB_NAME,
     )
-    logger.info(
-        "[reconcile-transaction] Step 2 result | pg_payment=%s",
-        pg_payment,
-    )
+    logger.info("[reconcile-transaction] Step 2 result | pg_payment=%s", pg_payment)
 
-    division_id, application_id, divisional_db_name = _parse_client_unique_id(
-        (pg_payment or {}).get("client_unique_id", "")
-    )
-    logger.info(
-        "[reconcile-transaction] Parsed client_unique_id | division_id=%s | application_id=%s | db=%s",
-        division_id,
-        application_id,
-        divisional_db_name,
-    )
+    if not pg_payment:
+        trail.append("Not in pg_service.pg_payments")
+        # ── Step 4: pg_payments_history fallback ──
+        logger.info("[reconcile-transaction] Step 4 | history check | invoice_no=%s", invoice_no)
+        history_found = _find_in_history(invoice_no)
+        logger.info("[reconcile-transaction] Step 4 result | history_found=%s", history_found)
+        if history_found:
+            trail.append(
+                "Found in pg_payments_history "
+                "(payment was processed but no active pg_payments record — possible refund or duplicate)"
+            )
+        else:
+            trail.append("Not in pg_payments_history — no record found in any table")
+        return _build_response(status="Failed", source="not_found", trail_steps=trail)
 
-    if (
-        pg_payment
-        and pg_payment.get("transaction_id")
-        and pg_payment.get("transaction_id") != tx_id
-    ):
+    pg_tx_id  = pg_payment.get("transaction_id")
+    pg_status = pg_payment.get("status")
+    cuid      = pg_payment.get("client_unique_id") or ""
+
+    # Transaction ID consistency check
+    if pg_tx_id and pg_tx_id != tx_id:
+        trail.append(
+            f"Found in pg_payments but Transaction ID mismatch "
+            f"(expected {tx_id!r}, pg_payments has {pg_tx_id!r})"
+        )
         return _build_response(
-            status="Hold",
-            source="pg_service.pg_payments",
-            message="Transaction ID mismatch between request and pg_service.pg_payments for this invoice.",
+            status="Hold", source="pg_service.pg_payments",
+            trail_steps=trail, manual_review=True,
         )
 
-    pg_has_success_status = False
-    if pg_payment and pg_payment.get("client_unique_id"):
-        logger.info(
-            "[reconcile-transaction] Step 2.1 | Checking success status for client_unique_id=%s",
-            pg_payment.get("client_unique_id"),
+    # PDF: status must be 1 (Success) to proceed
+    if pg_status != 1:
+        STATUS_LABELS = {0: "Pending", 2: "Processing", -1: "Failed", -2: "Reversed"}
+        label = STATUS_LABELS.get(pg_status, f"Status={pg_status}")
+        trail.append(
+            f"Found in pg_payments but payment status is not Success ({label}) — "
+            "payment was not completed successfully"
         )
+        return _build_response(status="Failed", source="pg_service.pg_payments", trail_steps=trail)
+
+    trail.append("Found in pg_payments (Status: Success)")
+
+    # Step 2.1: Cross-check success via client_unique_id
+    pg_has_success_status = True
+    if cuid:
+        logger.info("[reconcile-transaction] Step 2.1 | client_unique_id check | %s", cuid)
         success_row = _query_mysql_one(
-            """
-            SELECT 1 AS found
-            FROM pg_payments
-            WHERE client_unique_id = %s
-              AND status = 1
-            LIMIT 1
-            """,
-            (pg_payment.get("client_unique_id"),),
+            "SELECT 1 AS found FROM pg_payments WHERE client_unique_id = %s AND status = 1 LIMIT 1",
+            (cuid,),
             database=settings.PG_SERVICE_DB_NAME,
         )
         pg_has_success_status = bool(success_row)
-        logger.info(
-            "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
-            pg_has_success_status,
-        )
+        logger.info("[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s", pg_has_success_status)
 
-    if pg_payment:
-        divisional_payment = None
+    division_id, application_id, divisional_db_name = _parse_client_unique_id(cuid)
+    logger.info(
+        "[reconcile-transaction] Parsed client_unique_id | division_id=%s | application_id=%s | db=%s",
+        division_id, application_id, divisional_db_name,
+    )
+
+    # ── Step 3: Divisional DB payments ───────────────────────────────
+    divisional_payment = None
+    if application_id:
+        logger.info(
+            "[reconcile-transaction] Step 3 | divisional check | db=%s | application_id=%s",
+            divisional_db_name, application_id,
+        )
+        divisional_payment = _query_mysql_one(
+            """
+            SELECT application_id, transaction_id, amount, request_date, status
+            FROM payments
+            WHERE application_id = %s
+            LIMIT 1
+            """,
+            (application_id,),
+            database=divisional_db_name,
+        )
+        logger.info("[reconcile-transaction] Step 3 result | divisional_payment=%s", divisional_payment)
+    else:
+        logger.info("[reconcile-transaction] Step 3 skipped | no application_id in client_unique_id")
+
+    if not divisional_payment:
         if application_id:
-            logger.info(
-                "[reconcile-transaction] Step 3 | Checking divisional_db.payments for application_id=%s",
-                application_id,
-            )
-            divisional_payment = _query_mysql_one(
-                """
-                SELECT application_id, transaction_id, amount, request_date, status
-                FROM payments
-                WHERE application_id = %s
-                LIMIT 1
-                """,
-                (application_id,),
-                database=divisional_db_name,
-            )
-            logger.info(
-                "[reconcile-transaction] Step 3 result | divisional_payment=%s",
-                divisional_payment,
+            trail.append(
+                f"Not found in {divisional_db_name}.payments (application_id={application_id}) — "
+                "possible data sync issue"
             )
         else:
-            logger.info(
-                "[reconcile-transaction] Step 3 skipped | no application_id parsed from client_unique_id"
-            )
-
-        amount_ok = divisional_payment and _amount_matches(
-            pg_payment.get("amount"), divisional_payment.get("amount")
-        )
-        date_ok = divisional_payment and _date_matches(
-            pg_payment.get("created_at"), divisional_payment.get("request_date")
-        )
-        divisional_status = (divisional_payment or {}).get("status")
-        logger.info(
-            "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
-            bool(amount_ok),
-            bool(date_ok),
-            divisional_status,
+            trail.append("Divisional DB check skipped — application_id missing from client_unique_id")
+        return _build_response(
+            status="Hold", source="divisional_db.payments",
+            trail_steps=trail, manual_review=True,
         )
 
-        if (
-            divisional_payment
-            and pg_has_success_status
-            and divisional_status in (-1, 3)
-        ):
-            return _build_response(
-                status="Hold",
-                source="divisional_db.payments",
-                message=(
-                    "pg_service indicates success status but divisional payments status requires manual verification "
-                    "(PDF rule: status -1 or 3)."
-                ),
-            )
-
-        if divisional_payment and amount_ok and date_ok:
-            return _build_response(
-                status="Success",
-                source="divisional_db.payments",
-                message="Transaction verified successfully from divisional database.",
-            )
-
-        if divisional_payment:
-            return _build_response(
-                status="Hold",
-                source="divisional_db.payments",
-                message="Record found but amount/date verification mismatch between pg_service.pg_payments and divisional payments. Manual review required.",
-            )
+    divisional_status = divisional_payment.get("status")
+    amount_ok = _amount_matches(pg_payment.get("amount"), divisional_payment.get("amount"))
+    date_ok   = _date_matches(pg_payment.get("created_at"), divisional_payment.get("request_date"))
 
     logger.info(
-        "[reconcile-transaction] Step 4 | Cross-checking pg_payments_history for invoice_no=%s",
-        invoice_no,
+        "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
+        bool(amount_ok), bool(date_ok), divisional_status,
     )
-    history_found = _find_in_history(invoice_no)
-    logger.info(
-        "[reconcile-transaction] Step 4 result | history_found=%s",
-        history_found,
+
+    DIV_STATUS = {1: "Success", 3: "Cancelled", -1: "In Progress", 0: "Pending"}
+    div_label = DIV_STATUS.get(divisional_status, f"Status={divisional_status}")
+
+    # PDF rule: divisional status -1/3 with pg success → Hold
+    if pg_has_success_status and divisional_status in (-1, 3):
+        trail.append(
+            f"Found in {divisional_db_name}.payments but Divisional Status is '{div_label}' — "
+            "pg_service shows success but divisional record not finalised"
+        )
+        return _build_response(
+            status="Hold", source="divisional_db.payments",
+            trail_steps=trail, manual_review=True,
+        )
+
+    # Full match → Success
+    if divisional_status == 1 and amount_ok and date_ok:
+        trail.append(
+            f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Status: {div_label})"
+        )
+        return _build_response(status="Success", source="divisional_db.payments", trail_steps=trail)
+
+    # Mismatch → Hold (PDF: automated resolution not applicable)
+    mismatches = []
+    if not amount_ok:
+        mismatches.append(
+            f"Amount mismatch (pg: {pg_payment.get('amount')}, divisional: {divisional_payment.get('amount')})"
+        )
+    if not date_ok:
+        mismatches.append(
+            f"Date mismatch (pg: {pg_payment.get('created_at')}, divisional: {divisional_payment.get('request_date')})"
+        )
+    if divisional_status != 1:
+        mismatches.append(f"Divisional Status is '{div_label}' (expected Success)")
+
+    trail.append(
+        f"Found in {divisional_db_name}.payments but verification failed — "
+        + ", ".join(mismatches)
     )
     return _build_response(
-        status="Failed",
-        source="not_found",
-        message="Transaction record missing in pg_service and divisional db. Cross-matched with pg_payments_history.",
+        status="Hold", source="divisional_db.payments",
+        trail_steps=trail, manual_review=True,
     )
 
 
@@ -814,7 +847,8 @@ async def _process_full_pipeline(
         )
 
         processed_transaction_items: List[FullPipelineTransactionResponse] = []
-        feedbacks: List[str] = []   # parallel list of "Success"/"Failed" per raw_row
+        feedbacks: List[str] = []    # "Success" / "Failed" per row
+        remarks: List[str] = []      # full reconciliation message per row
 
         for transaction in transactions:
             tx_id = transaction.transaction_id or ""
@@ -827,8 +861,10 @@ async def _process_full_pipeline(
 
             reconciliation = _reconcile_transaction(tx_id, invoice_no)
             processed_transactions_count += 1
-            feedback_label = "Success" if reconciliation.status == "Success" else "Failed"
+            # Use exact reconciliation status: Success / Hold / Failed / Duplicate
+            feedback_label = reconciliation.status
             feedbacks.append(feedback_label)
+            remarks.append(reconciliation.message)
 
             processed_transaction_items.append(
                 FullPipelineTransactionResponse(
@@ -850,11 +886,14 @@ async def _process_full_pipeline(
             reply_subject = (
                 subject if subject.lower().startswith("re:") else f"Re: {subject}"
             )
+            # TODO: Change recipient_email to `sender` to reply to the original
+            #       complaint email address once testing is complete.
             feedback_sent = await sender_service.send_mirrored_reply(
-                recipient_email=sender,          # reply to the complaint sender
+                recipient_email=settings.IMAP_EMAIL,  # currently: preyankaranisarkar@gmail.com
                 subject=reply_subject,
                 raw_rows=raw_rows,
                 feedbacks=feedbacks,
+                remarks=remarks,
                 gateway=gateway,
                 in_reply_to=original_message_id,
                 references=original_message_id,

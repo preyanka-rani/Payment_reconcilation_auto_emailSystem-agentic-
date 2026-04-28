@@ -359,18 +359,20 @@ class EmailSendService:
         subject: str,
         raw_rows: list,
         feedbacks: list,
+        remarks: list = None,
         gateway: str = "",
         in_reply_to: str = "",
         references: str = "",
     ) -> bool:
         """
         Send a feedback email that mirrors the original complaint table exactly,
-        adding only a final 'Feedback' column (Success / Failed).
+        adding a 'Feedback' column and a 'System Remarks' column with the full
+        reconciliation explanation.
 
         Sets In-Reply-To and References so the reply appears in the same thread.
         """
         try:
-            body_html = self._build_mirrored_body(raw_rows, feedbacks, gateway)
+            body_html = self._build_mirrored_body(raw_rows, feedbacks, remarks or [], gateway)
 
             message = MIMEMultipart("alternative")
             message["Subject"] = subject
@@ -406,6 +408,7 @@ class EmailSendService:
         subject: str,
         raw_rows: list,
         feedbacks: list,
+        remarks: list = None,
         gateway: str = "",
         in_reply_to: str = "",
         references: str = "",
@@ -420,41 +423,52 @@ class EmailSendService:
         return loop.run_until_complete(
             self.send_mirrored_reply(
                 recipient_email, subject, raw_rows, feedbacks,
-                gateway, in_reply_to, references,
+                remarks or [], gateway, in_reply_to, references,
             )
         )
 
     def _build_mirrored_body(
-        self, raw_rows: list, feedbacks: list, gateway: str = ""
+        self, raw_rows: list, feedbacks: list, remarks: list = None, gateway: str = ""
     ) -> str:
         """
         Build HTML that mirrors the original complaint table column-for-column,
-        then appends a colour-coded 'Feedback' column.
+        then appends a colour-coded 'Feedback' column and a 'System Remarks'
+        column with the full reconciliation explanation.
         """
         if not raw_rows:
             return "<p>No transactions to report.</p>"
 
+        remarks = remarks or []
         headers = list(raw_rows[0].keys())
-        feedback_col = "Feedback"
 
         # Build <th> row
-        th_cells = "".join(
-            f"<th>{html.escape(h)}</th>" for h in headers
-        )
-        th_cells += f"<th>{feedback_col}</th>"
+        th_cells = "".join(f"<th>{html.escape(h)}</th>" for h in headers)
+        th_cells += "<th>Feedback</th>"
+        th_cells += "<th>System Remarks</th>"
 
         # Build <tr> rows
         tbody_html = ""
         for i, row in enumerate(raw_rows):
             status = feedbacks[i] if i < len(feedbacks) else "Failed"
-            color = "#008a2e" if status.lower() == "success" else "#c62828"
+            remark = remarks[i] if i < len(remarks) else ""
+            status_lower = status.lower()
+            if status_lower == "success":
+                color = "#008a2e"   # green
+            elif status_lower == "hold":
+                color = "#e65c00"   # orange
+            else:
+                color = "#c62828"   # red
             td_cells = "".join(
                 f"<td>{html.escape(str(row.get(h, '')))}</td>"
                 for h in headers
             )
             td_cells += (
-                f'<td style="color:{color};font-weight:700;">'
+                f'<td style="color:{color};font-weight:700;white-space:nowrap;">'
                 f"{html.escape(status)}</td>"
+            )
+            td_cells += (
+                f'<td style="font-size:12px;color:#444;min-width:200px;">'
+                f"{html.escape(str(remark))}</td>"
             )
             tbody_html += f"<tr>{td_cells}</tr>\n"
 
