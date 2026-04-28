@@ -443,6 +443,98 @@ def _query_mysql_one(
         conn.close()
 
 
+def _query_mysql_many(
+    query: str, params: tuple = (), database: str | None = None
+) -> List[Dict]:
+    """
+    Execute a multi-row SELECT against the appropriate MySQL cluster.
+    Returns a list of row dicts (empty list if none found).
+
+    Routing is identical to _query_mysql_one.
+    """
+    if database == settings.PG_SERVICE_DB_NAME:
+        host = settings.PG_SERVICE_DB_HOST
+        port = int(settings.PG_SERVICE_DB_PORT or 3306)
+        user = settings.PG_SERVICE_DB_USER
+        password = settings.PG_SERVICE_DB_PASSWORD
+    elif database and database.startswith("mutation_"):
+        host, port, user, password = _get_divisional_cluster_params(database)
+    else:
+        raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
+
+    logger.debug(
+        "[mysql] Connecting (many) | host=%s | port=%s | db=%s", host, port, database
+    )
+
+    conn = mysql.connector.connect(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+    )
+    cursor = None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(query, params)
+        return cursor.fetchall() or []
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.close()
+
+
+def _find_best_divisional_match(
+    rows: List[Dict], pg_created_at
+) -> Dict | None:
+    """
+    From a list of divisional payments rows (all sharing the same application_id),
+    return the single row whose request_date is CLOSEST to pg_payments.created_at.
+
+    Selection priority:
+      1. Exact calendar-date match  (request_date.date() == pg_created_at.date())
+      2. Minimum absolute time-delta among all rows  (nearest timestamp)
+      3. If none have a parseable date, fall back to the first row.
+
+    This fixes the LIMIT 1 bug where the system blindly picked the oldest row
+    instead of the one that actually corresponds to the disputed transaction.
+    """
+    if not rows:
+        return None
+    if not pg_created_at:
+        return rows[0]  # no reference date available – keep original fallback
+
+    if isinstance(pg_created_at, datetime):
+        pg_dt = pg_created_at
+    else:
+        try:
+            pg_dt = datetime.fromisoformat(str(pg_created_at))
+        except ValueError:
+            return rows[0]
+
+    best_row = None
+    best_delta = None  # timedelta
+
+    for row in rows:
+        rd = row.get("request_date")
+        if not rd:
+            continue
+        if isinstance(rd, datetime):
+            div_dt = rd
+        else:
+            try:
+                div_dt = datetime.fromisoformat(str(rd))
+            except ValueError:
+                continue
+
+        delta = abs((pg_dt - div_dt).total_seconds())
+        if best_delta is None or delta < best_delta:
+            best_delta = delta
+            best_row = row
+
+    return best_row if best_row is not None else rows[0]
+
+
 def _parse_client_unique_id(
     client_unique_id: str,
 ) -> tuple[str | None, str | None, str]:
@@ -724,23 +816,34 @@ def _reconcile_transaction(
     )
 
     # ── Step 3: Divisional DB payments ───────────────────────────────
-    divisional_payment = None
+    # Fetch ALL rows for this application_id (no LIMIT), then pick the row
+    # whose request_date is closest to pg_payments.created_at.  This prevents
+    # the previous LIMIT 1 bug that silently matched the wrong (oldest) row.
+    divisional_rows: List[Dict] = []
+    divisional_payment: Dict | None = None
+
     if application_id:
         logger.info(
             "[reconcile-transaction] Step 3 | divisional check | db=%s | application_id=%s",
             divisional_db_name, application_id,
         )
-        divisional_payment = _query_mysql_one(
+        divisional_rows = _query_mysql_many(
             """
             SELECT application_id, transaction_id, amount, request_date, status
             FROM payments
             WHERE application_id = %s
-            LIMIT 1
+            ORDER BY request_date ASC
             """,
             (application_id,),
             database=divisional_db_name,
         )
-        logger.info("[reconcile-transaction] Step 3 result | divisional_payment=%s", divisional_payment)
+        divisional_payment = _find_best_divisional_match(
+            divisional_rows, pg_payment.get("created_at")
+        )
+        logger.info(
+            "[reconcile-transaction] Step 3 result | rows_found=%s | best_match=%s",
+            len(divisional_rows), divisional_payment,
+        )
     else:
         logger.info("[reconcile-transaction] Step 3 skipped | no application_id in client_unique_id")
 
@@ -769,10 +872,14 @@ def _reconcile_transaction(
     DIV_STATUS = {1: "Success", 3: "Cancelled", -1: "In Progress", 0: "Pending"}
     div_label = DIV_STATUS.get(divisional_status, f"Status={divisional_status}")
 
-    # PDF rule: divisional status -1/3 with pg success → Hold
+    # Document Case 1 & 2: pg_payments status=1 but divisional status is -1 or 3
+    # → Cannot auto-resolve; requires manual site verification (Hold).
     if pg_has_success_status and divisional_status in (-1, 3):
         trail.append(
-            f"Found in {divisional_db_name}.payments but Divisional Status is '{div_label}' — "
+            f"Found in {divisional_db_name}.payments "
+            f"(best date-matched row: request_date={divisional_payment.get('request_date')}, "
+            f"tx_id={divisional_payment.get('transaction_id')!r}) "
+            f"but Divisional Status is '{div_label}' — "
             "pg_service shows success but divisional record not finalised"
         )
         return _build_response(
@@ -780,28 +887,30 @@ def _reconcile_transaction(
             trail_steps=trail, manual_review=True,
         )
 
-    # Full match → Success
+    # Full match → Success (amount, date, status all correct)
     if divisional_status == 1 and amount_ok and date_ok:
         trail.append(
             f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Status: {div_label})"
         )
         return _build_response(status="Success", source="divisional_db.payments", trail_steps=trail)
 
-    # Mismatch → Hold (PDF: automated resolution not applicable)
+    # Mismatch → Hold (document: automated resolution not applicable)
     mismatches = []
     if not amount_ok:
         mismatches.append(
-            f"Amount mismatch (pg: {pg_payment.get('amount')}, divisional: {divisional_payment.get('amount')})"
+            f"Amount mismatch (pg: {pg_payment.get('amount')}, "
+            f"divisional best-match: {divisional_payment.get('amount')})"
         )
     if not date_ok:
         mismatches.append(
-            f"Date mismatch (pg: {pg_payment.get('created_at')}, divisional: {divisional_payment.get('request_date')})"
+            f"Date mismatch (pg: {pg_payment.get('created_at')}, "
+            f"divisional best-match: {divisional_payment.get('request_date')})"
         )
     if divisional_status != 1:
         mismatches.append(f"Divisional Status is '{div_label}' (expected Success)")
 
     trail.append(
-        f"Found in {divisional_db_name}.payments but verification failed — "
+        f"Found in {divisional_db_name}.payments (best date-matched row) but verification failed — "
         + ", ".join(mismatches)
     )
     return _build_response(
