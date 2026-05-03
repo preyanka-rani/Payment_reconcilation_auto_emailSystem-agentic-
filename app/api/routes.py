@@ -775,7 +775,8 @@ def _reconcile_transaction(
     cuid      = pg_payment.get("client_unique_id") or ""
 
     # Transaction ID consistency check
-    if pg_tx_id and pg_tx_id != tx_id:
+    # Exception: Sometimes the system accidentally saves the invoice_no as the transaction_id.
+    if pg_tx_id and pg_tx_id != tx_id and pg_tx_id != invoice_no:
         trail.append(
             f"Found in pg_payments but Transaction ID mismatch "
             f"(expected {tx_id!r}, pg_payments has {pg_tx_id!r})"
