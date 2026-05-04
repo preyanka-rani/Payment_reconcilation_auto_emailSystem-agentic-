@@ -1084,6 +1084,10 @@ async def _process_full_pipeline(
             #       complaint email address once testing is complete.
             feedback_sent = await sender_service.send_mirrored_reply(
                 recipient_email=settings.IMAP_EMAIL,  # currently: preyankaranisarkar@gmail.com
+
+            # feedback_sent = await sender_service.send_mirrored_reply(
+            #     recipient_email=sender,  # reply to the original complaint sender
+            
                 subject=reply_subject,
                 raw_rows=raw_rows,
                 feedbacks=feedbacks,
@@ -1167,8 +1171,10 @@ async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
     """
     Fetch unread emails and extract mutation payment complaint rows.
 
+    Supports both Excel attachments and HTML body tables (Excel takes priority).
     This endpoint only reads unread emails and returns parsed complaint info.
-    It does not mark emails as read.
+    It does not mark emails as read. Temporary attachment files are deleted
+    after extraction.
     """
     try:
         email_service = EmailIngestService()
@@ -1184,17 +1190,30 @@ async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
             from_email = _extract_email_address(raw_from)
 
             keyword_hits = _find_keyword_hits(f"{subject} {body}")
+
+            # Delete any saved attachments before skipping or after processing
+            attachment_paths = [
+                a.get("path", "") for a in mail.get("attachments", []) if a.get("path")
+            ]
+
             if not keyword_hits:
+                if attachment_paths:
+                    email_service.delete_attachments(attachment_paths)
                 continue
 
             gateway = _detect_gateway(from_email, subject, body)
-            rows = _extract_rows_from_html_table(body)
-            tx_rows = [_to_complaint_transaction(r, gateway) for r in rows]
+            # Use _extract_transaction_items to support Excel attachments + HTML fallback
+            raw_rows = _extract_transaction_items(mail)
+            tx_rows = [_to_complaint_transaction(r, gateway) for r in raw_rows]
             tx_rows = [
                 t
                 for t in tx_rows
                 if t.transaction_id or t.mutation_invoice_no or t.amount is not None
             ]
+
+            # Clean up temp attachment files now that rows have been extracted
+            if attachment_paths:
+                email_service.delete_attachments(attachment_paths)
 
             extracted_total += len(tx_rows)
             matched_items.append(
