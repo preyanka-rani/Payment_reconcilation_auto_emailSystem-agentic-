@@ -132,7 +132,7 @@ class EmailIngestService:
         raw_msg_id = msg.headers.get("message-id", [""])[0].strip()
         email_data = {
             "msg_id": str(msg.uid),
-            "message_id": raw_msg_id,   # e.g. <abc123@mail.gmail.com>
+            "message_id": raw_msg_id,  # e.g. <abc123@mail.gmail.com>
             "from": msg.from_,
             "to": msg.to,
             "subject": msg.subject,
@@ -170,6 +170,29 @@ class EmailIngestService:
             logger.info(f"Marked email {msg_id} as read")
         except Exception as e:
             logger.error(f"Error marking email as read: {e}")
+
+    def delete_attachments(self, attachment_paths: List[str]) -> None:
+        """
+        Delete temporary attachment files from disk after processing.
+
+        Args:
+            attachment_paths: List of file paths returned by ``_save_attachment``.
+        """
+        for path in attachment_paths:
+            if not path:
+                continue
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    logger.info("Attachment deleted | path=%s", path)
+                else:
+                    logger.debug(
+                        "Attachment not found (already deleted?) | path=%s", path
+                    )
+            except Exception as exc:
+                logger.error(
+                    "Failed to delete attachment | path=%s | error=%s", path, exc
+                )
 
     def move_to_folder(self, msg_id, folder: str):
         """

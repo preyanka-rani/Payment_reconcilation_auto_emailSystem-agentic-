@@ -2,11 +2,15 @@
 FastAPI routes for email processing
 """
 
+import os
 import html
 import logging
 import re
 from datetime import datetime
 from typing import Dict, List
+
+import pandas as pd
+from app.utils.excel_parser import extract_rows_from_excel, is_excel_attachment
 
 import mysql.connector
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -55,14 +59,14 @@ MUTATION_KEYWORDS = [
 # Division ID → MySQL database name mapping (from client_unique_id field)
 # Names must match the actual database names on the MySQL servers.
 DIVISION_DB_MAP: dict[str, str] = {
-    "1": "mutation_barisal",      # Cluster 2 (172.16.46.169)
-    "2": "mutation_chottogram",   # Cluster 2 (172.16.46.169)
-    "3": "mutation_dhaka",        # Cluster 1 (172.16.46.165)
-    "4": "mutation_khulna",       # Cluster 2 (172.16.46.169)
-    "5": "mutation_rajshahi",     # Cluster 1 (172.16.46.165)
-    "6": "mutation_rangpur",      # Cluster 1 (172.16.46.165)
-    "7": "mutation_sylhet",       # Cluster 1 (172.16.46.165)
-    "8": "mutation_mymensingh",   # Cluster 2 (172.16.46.169)
+    "1": "mutation_barisal",  # Cluster 2 (172.16.46.169)
+    "2": "mutation_chottogram",  # Cluster 2 (172.16.46.169)
+    "3": "mutation_dhaka",  # Cluster 1 (172.16.46.165)
+    "4": "mutation_khulna",  # Cluster 2 (172.16.46.169)
+    "5": "mutation_rajshahi",  # Cluster 1 (172.16.46.165)
+    "6": "mutation_rangpur",  # Cluster 1 (172.16.46.165)
+    "7": "mutation_sylhet",  # Cluster 1 (172.16.46.165)
+    "8": "mutation_mymensingh",  # Cluster 2 (172.16.46.169)
 }
 
 # Databases that live on Cluster 2 (172.16.46.169)
@@ -115,7 +119,13 @@ def _extract_rows_from_html_table(body: str) -> List[Dict[str, str]]:
     """
     # Keywords that identify a payment table header
     HEADER_KEYWORDS = (
-        "txn", "transaction", "trx", "wallet", "merchant", "ticket", "amount",
+        "txn",
+        "transaction",
+        "trx",
+        "wallet",
+        "merchant",
+        "ticket",
+        "amount",
     )
 
     def _is_payment_header(cells: List[str]) -> bool:
@@ -162,7 +172,7 @@ def _extract_rows_from_html_table(body: str) -> List[Dict[str, str]]:
             continue  # this table has no recognisable payment header
 
         headers = table_rows[header_idx]
-        data_rows = table_rows[header_idx + 1:]
+        data_rows = table_rows[header_idx + 1 :]
 
         for row in data_rows:
             if len(row) < 2:
@@ -261,17 +271,22 @@ def _to_complaint_transaction(
             # Trx ID        = Upay's own transaction reference → transaction_id
             # Merchant Trx ID = pg_service pay_unique_id → invoice/pay_unique_id
             "transaction_id": [
-                "trx id",       # matches 'Trx ID' exactly
+                "trx id",  # matches 'Trx ID' exactly
                 "txn id",
                 "transaction id",
             ],
             "invoice": [
-                "merchant trx id",          # matches 'Merchant Trx ID'
+                "merchant trx id",  # matches 'Merchant Trx ID'
                 "merchant trxid",
                 "merchant transaction id",
                 "merchant invoice number",
             ],
-            "date": ["completed at", "date", "transaction date", "transaction date and time"],
+            "date": [
+                "completed at",
+                "date",
+                "transaction date",
+                "transaction date and time",
+            ],
             "amount": ["amount", "txn amount", "transaction amount"],
         },
         "ekpay": {
@@ -421,9 +436,7 @@ def _query_mysql_one(
     else:
         raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
 
-    logger.debug(
-        "[mysql] Connecting | host=%s | port=%s | db=%s", host, port, database
-    )
+    logger.debug("[mysql] Connecting | host=%s | port=%s | db=%s", host, port, database)
 
     conn = mysql.connector.connect(
         host=host,
@@ -484,9 +497,7 @@ def _query_mysql_many(
         conn.close()
 
 
-def _find_best_divisional_match(
-    rows: List[Dict], pg_created_at
-) -> Dict | None:
+def _find_best_divisional_match(rows: List[Dict], pg_created_at) -> Dict | None:
     """
     From a list of divisional payments rows (all sharing the same application_id),
     return the single row whose request_date is CLOSEST to pg_payments.created_at.
@@ -633,15 +644,41 @@ def _extract_transaction_items(
 ) -> tuple[str, str, str, List[ComplaintTransactionResponse], List[Dict[str, str]]]:
     """
     Returns (sender, subject, gateway, tx_rows, raw_rows) where raw_rows preserves
-    the original column names from the email's HTML table (1-to-1 with tx_rows).
+    the original column names from the email's HTML table or Excel attachment
+    (1-to-1 with tx_rows).
+
+    Priority:
+      1. Rows found in Excel attachments (bKash/Nagad reconciliation sheets)
+      2. Rows found in the HTML body table (complaint emails)
+    If both sources yield rows, Excel attachment rows take precedence.
     """
     subject = email_data.get("subject", "") or ""
     body = email_data.get("body", "") or ""
     raw_from = email_data.get("from", "") or ""
     sender = _extract_email_address(raw_from)
     gateway = _detect_gateway(sender, subject, body)
-    rows = _extract_rows_from_html_table(body)
-    pairs = [(row, _to_complaint_transaction(row, gateway)) for row in rows]
+
+    # --- Source 1: Excel attachments ------------------------------------------
+    all_raw_rows: List[Dict[str, str]] = []
+    for attachment in email_data.get("attachments", []):
+        filename = attachment.get("filename", "")
+        filepath = attachment.get("path", "")
+        if not is_excel_attachment(filename) or not filepath:
+            continue
+        excel_rows = extract_rows_from_excel(filepath)
+        if excel_rows:
+            logger.info(
+                "[extract-items] Excel attachment used | file=%s | rows=%s",
+                filename,
+                len(excel_rows),
+            )
+            all_raw_rows.extend(excel_rows)
+
+    # --- Source 2: HTML body table (fallback if no Excel rows found) -----------
+    if not all_raw_rows:
+        all_raw_rows = _extract_rows_from_html_table(body)
+
+    pairs = [(row, _to_complaint_transaction(row, gateway)) for row in all_raw_rows]
     # Keep only pairs that have at least one recognisable field
     valid_pairs = [
         (raw, tx)
@@ -698,10 +735,12 @@ def _reconcile_transaction(
         steps = list(trail_steps)
         if manual_review:
             steps.append("Requires manual review.")
-        message = " -> ".join(steps)   # ASCII arrow avoids Windows cp1252 issues
+        message = " -> ".join(steps)  # ASCII arrow avoids Windows cp1252 issues
         logger.info(
             "[reconcile-transaction] Final decision | transaction_id=%s | status=%s | remarks=%s",
-            tx_id, status, message,
+            tx_id,
+            status,
+            message,
         )
         return ReconcileTransactionResponse(
             transaction_id=tx_id,
@@ -734,7 +773,9 @@ def _reconcile_transaction(
 
     if challan_row:
         trail.append("Found and verified directly in pg_service.challan")
-        return _build_response(status="Success", source="pg_service.challan", trail_steps=trail)
+        return _build_response(
+            status="Success", source="pg_service.challan", trail_steps=trail
+        )
 
     trail.append("Not in pg_service.challan")
 
@@ -758,9 +799,13 @@ def _reconcile_transaction(
     if not pg_payment:
         trail.append("Not in pg_service.pg_payments")
         # ── Step 4: pg_payments_history fallback ──
-        logger.info("[reconcile-transaction] Step 4 | history check | invoice_no=%s", invoice_no)
+        logger.info(
+            "[reconcile-transaction] Step 4 | history check | invoice_no=%s", invoice_no
+        )
         history_found = _find_in_history(invoice_no)
-        logger.info("[reconcile-transaction] Step 4 result | history_found=%s", history_found)
+        logger.info(
+            "[reconcile-transaction] Step 4 result | history_found=%s", history_found
+        )
         if history_found:
             trail.append(
                 "Found in pg_payments_history "
@@ -770,9 +815,9 @@ def _reconcile_transaction(
             trail.append("Not in pg_payments_history — no record found in any table")
         return _build_response(status="Failed", source="not_found", trail_steps=trail)
 
-    pg_tx_id  = pg_payment.get("transaction_id")
+    pg_tx_id = pg_payment.get("transaction_id")
     pg_status = pg_payment.get("status")
-    cuid      = pg_payment.get("client_unique_id") or ""
+    cuid = pg_payment.get("client_unique_id") or ""
 
     # Transaction ID consistency check
     # Exception: Sometimes the system accidentally saves the invoice_no as the transaction_id.
@@ -782,8 +827,10 @@ def _reconcile_transaction(
             f"(expected {tx_id!r}, pg_payments has {pg_tx_id!r})"
         )
         return _build_response(
-            status="Hold", source="pg_service.pg_payments",
-            trail_steps=trail, manual_review=True,
+            status="Hold",
+            source="pg_service.pg_payments",
+            trail_steps=trail,
+            manual_review=True,
         )
 
     # PDF: status must be 1 (Success) to proceed
@@ -794,26 +841,35 @@ def _reconcile_transaction(
             f"Found in pg_payments but payment status is not Success ({label}) — "
             "payment was not completed successfully"
         )
-        return _build_response(status="Failed", source="pg_service.pg_payments", trail_steps=trail)
+        return _build_response(
+            status="Failed", source="pg_service.pg_payments", trail_steps=trail
+        )
 
     trail.append("Found in pg_payments (Status: Success)")
 
     # Step 2.1: Cross-check success via client_unique_id
     pg_has_success_status = True
     if cuid:
-        logger.info("[reconcile-transaction] Step 2.1 | client_unique_id check | %s", cuid)
+        logger.info(
+            "[reconcile-transaction] Step 2.1 | client_unique_id check | %s", cuid
+        )
         success_row = _query_mysql_one(
             "SELECT 1 AS found FROM pg_payments WHERE client_unique_id = %s AND status = 1 LIMIT 1",
             (cuid,),
             database=settings.PG_SERVICE_DB_NAME,
         )
         pg_has_success_status = bool(success_row)
-        logger.info("[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s", pg_has_success_status)
+        logger.info(
+            "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
+            pg_has_success_status,
+        )
 
     division_id, application_id, divisional_db_name = _parse_client_unique_id(cuid)
     logger.info(
         "[reconcile-transaction] Parsed client_unique_id | division_id=%s | application_id=%s | db=%s",
-        division_id, application_id, divisional_db_name,
+        division_id,
+        application_id,
+        divisional_db_name,
     )
 
     # ── Step 3: Divisional DB payments ───────────────────────────────
@@ -826,7 +882,8 @@ def _reconcile_transaction(
     if application_id:
         logger.info(
             "[reconcile-transaction] Step 3 | divisional check | db=%s | application_id=%s",
-            divisional_db_name, application_id,
+            divisional_db_name,
+            application_id,
         )
         divisional_rows = _query_mysql_many(
             """
@@ -843,10 +900,13 @@ def _reconcile_transaction(
         )
         logger.info(
             "[reconcile-transaction] Step 3 result | rows_found=%s | best_match=%s",
-            len(divisional_rows), divisional_payment,
+            len(divisional_rows),
+            divisional_payment,
         )
     else:
-        logger.info("[reconcile-transaction] Step 3 skipped | no application_id in client_unique_id")
+        logger.info(
+            "[reconcile-transaction] Step 3 skipped | no application_id in client_unique_id"
+        )
 
     if not divisional_payment:
         if application_id:
@@ -855,19 +915,29 @@ def _reconcile_transaction(
                 "possible data sync issue"
             )
         else:
-            trail.append("Divisional DB check skipped — application_id missing from client_unique_id")
+            trail.append(
+                "Divisional DB check skipped — application_id missing from client_unique_id"
+            )
         return _build_response(
-            status="Hold", source="divisional_db.payments",
-            trail_steps=trail, manual_review=True,
+            status="Hold",
+            source="divisional_db.payments",
+            trail_steps=trail,
+            manual_review=True,
         )
 
     divisional_status = divisional_payment.get("status")
-    amount_ok = _amount_matches(pg_payment.get("amount"), divisional_payment.get("amount"))
-    date_ok   = _date_matches(pg_payment.get("created_at"), divisional_payment.get("request_date"))
+    amount_ok = _amount_matches(
+        pg_payment.get("amount"), divisional_payment.get("amount")
+    )
+    date_ok = _date_matches(
+        pg_payment.get("created_at"), divisional_payment.get("request_date")
+    )
 
     logger.info(
         "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
-        bool(amount_ok), bool(date_ok), divisional_status,
+        bool(amount_ok),
+        bool(date_ok),
+        divisional_status,
     )
 
     DIV_STATUS = {1: "Success", 3: "Cancelled", -1: "In Progress", 0: "Pending"}
@@ -884,8 +954,10 @@ def _reconcile_transaction(
             "pg_service shows success but divisional record not finalised"
         )
         return _build_response(
-            status="Hold", source="divisional_db.payments",
-            trail_steps=trail, manual_review=True,
+            status="Hold",
+            source="divisional_db.payments",
+            trail_steps=trail,
+            manual_review=True,
         )
 
     # Full match → Success (amount, date, status all correct)
@@ -893,7 +965,9 @@ def _reconcile_transaction(
         trail.append(
             f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Status: {div_label})"
         )
-        return _build_response(status="Success", source="divisional_db.payments", trail_steps=trail)
+        return _build_response(
+            status="Success", source="divisional_db.payments", trail_steps=trail
+        )
 
     # Mismatch → Hold (document: automated resolution not applicable)
     mismatches = []
@@ -915,8 +989,10 @@ def _reconcile_transaction(
         + ", ".join(mismatches)
     )
     return _build_response(
-        status="Hold", source="divisional_db.payments",
-        trail_steps=trail, manual_review=True,
+        status="Hold",
+        source="divisional_db.payments",
+        trail_steps=trail,
+        manual_review=True,
     )
 
 
@@ -948,17 +1024,24 @@ async def _process_full_pipeline(
 
     for mail in unread_emails:
         msg_id = mail.get("msg_id")
-        original_message_id = mail.get("message_id", "")  # RFC-2822 Message-ID for threading
-        sender, subject, gateway, transactions, raw_rows = _extract_transaction_items(mail)
+        original_message_id = mail.get(
+            "message_id", ""
+        )  # RFC-2822 Message-ID for threading
+        sender, subject, gateway, transactions, raw_rows = _extract_transaction_items(
+            mail
+        )
 
         logger.info(
             "[full-pipeline] Email | msg_id=%s | sender=%s | gateway=%s | transactions=%s",
-            msg_id, sender, gateway, len(transactions),
+            msg_id,
+            sender,
+            gateway,
+            len(transactions),
         )
 
         processed_transaction_items: List[FullPipelineTransactionResponse] = []
-        feedbacks: List[str] = []    # "Success" / "Failed" per row
-        remarks: List[str] = []      # full reconciliation message per row
+        feedbacks: List[str] = []  # "Success" / "Failed" per row
+        remarks: List[str] = []  # full reconciliation message per row
 
         for transaction in transactions:
             tx_id = transaction.transaction_id or ""
@@ -966,7 +1049,8 @@ async def _process_full_pipeline(
 
             logger.info(
                 "[full-pipeline] Reconciling | tx_id=%s | invoice_no=%s",
-                tx_id, invoice_no,
+                tx_id,
+                invoice_no,
             )
 
             reconciliation = _reconcile_transaction(tx_id, invoice_no)
@@ -1015,7 +1099,9 @@ async def _process_full_pipeline(
                     item.feedback_sent = True
                 logger.info(
                     "[full-pipeline] Reply sent | to=%s | rows=%s | msg_id=%s",
-                    sender, len(raw_rows), msg_id,
+                    sender,
+                    len(raw_rows),
+                    msg_id,
                 )
             else:
                 errors.append(
@@ -1034,6 +1120,18 @@ async def _process_full_pipeline(
                 err_msg = f"Failed to mark email {msg_id} as read: {exc}"
                 errors.append(err_msg)
                 logger.exception("[full-pipeline] %s", err_msg)
+
+        # Delete temporary attachment files now that processing is complete
+        attachment_paths = [
+            a.get("path", "") for a in mail.get("attachments", []) if a.get("path")
+        ]
+        if attachment_paths:
+            email_service.delete_attachments(attachment_paths)
+            logger.info(
+                "[full-pipeline] Deleted %s attachment(s) | msg_id=%s",
+                len(attachment_paths),
+                msg_id,
+            )
 
         processed_emails.append(
             FullPipelineEmailResponse(
@@ -1062,11 +1160,6 @@ async def _process_full_pipeline(
         len(response.errors),
     )
     return response
-
-
-
-
-
 
 
 @router.get("/email/unread-complaints", response_model=UnreadComplaintFetchResponse)
