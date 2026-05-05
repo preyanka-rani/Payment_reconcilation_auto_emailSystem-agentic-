@@ -930,8 +930,8 @@ def _reconcile_transaction(
                 f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
                 f"for application_id={application_id}, but none matched "
                 f"transaction_id={pg_payment.get('transaction_id')!r} "
-                f"(divisional transaction IDs found: {found_ids}) — "
-                "transaction ID mismatch → Failed"
+                # f"(divisional transaction IDs found: {found_ids}) — "
+                "transaction ID mismatch → Status Failed"
             )
             return _build_response(
                 status="Failed",
@@ -989,10 +989,10 @@ def _reconcile_transaction(
             manual_review=True,
         )
 
-    # Full match → Success (amount, date, status all correct)
+# Full match → Success (amount, date, status, and transaction_id all correct)
     if divisional_status == 1 and amount_ok and date_ok:
         trail.append(
-            f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Status: {div_label})"
+            f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Transaction ID OK, Status: {div_label})"
         )
         return _build_response(
             status="Success", source="divisional_db.payments", trail_steps=trail
