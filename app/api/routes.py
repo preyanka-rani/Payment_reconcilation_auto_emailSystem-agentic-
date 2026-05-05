@@ -895,12 +895,24 @@ def _reconcile_transaction(
             (application_id,),
             database=divisional_db_name,
         )
-        divisional_payment = _find_best_divisional_match(
-            divisional_rows, pg_payment.get("created_at")
+        # Per PDF Step 3: verify that the exact transaction_id exists in the divisional DB.
+        # PDF quote (translated): "Confirm whether the transaction was successful on that date
+        # with that transaction ID and that payment ID."
+        # A row carrying a different transaction_id is not a valid match — the PDF explicitly
+        # states that a transaction successful under a different transaction ID is Failed.
+        pg_txn_id = pg_payment.get("transaction_id", "")
+        divisional_payment = next(
+            (
+                r
+                for r in divisional_rows
+                if str(r.get("transaction_id", "")).upper() == pg_txn_id.upper()
+            ),
+            None,
         )
         logger.info(
-            "[reconcile-transaction] Step 3 result | rows_found=%s | best_match=%s",
+            "[reconcile-transaction] Step 3 result | rows_found=%s | txn_id_matched=%s | matched_row=%s",
             len(divisional_rows),
+            divisional_payment is not None,
             divisional_payment,
         )
     else:
@@ -909,7 +921,24 @@ def _reconcile_transaction(
         )
 
     if not divisional_payment:
-        if application_id:
+        if divisional_rows:
+            # Divisional records exist for this application but none carries the expected
+            # transaction_id. Per PDF Step 3: if the transaction was successful under a
+            # different transaction ID (on a different date or time), it is considered Failed.
+            found_ids = [str(r.get("transaction_id", "")) for r in divisional_rows]
+            trail.append(
+                f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
+                f"for application_id={application_id}, but none matched "
+                f"transaction_id={pg_payment.get('transaction_id')!r} "
+                f"(divisional transaction IDs found: {found_ids}) — "
+                "transaction ID mismatch → Failed"
+            )
+            return _build_response(
+                status="Failed",
+                source="divisional_db.payments",
+                trail_steps=trail,
+            )
+        elif application_id:
             trail.append(
                 f"Not found in {divisional_db_name}.payments (application_id={application_id}) — "
                 "possible data sync issue"
@@ -948,7 +977,7 @@ def _reconcile_transaction(
     if pg_has_success_status and divisional_status in (-1, 3):
         trail.append(
             f"Found in {divisional_db_name}.payments "
-            f"(best date-matched row: request_date={divisional_payment.get('request_date')}, "
+            f"(matched transaction row: request_date={divisional_payment.get('request_date')}, "
             f"tx_id={divisional_payment.get('transaction_id')!r}) "
             f"but Divisional Status is '{div_label}' — "
             "pg_service shows success but divisional record not finalised"
@@ -985,7 +1014,7 @@ def _reconcile_transaction(
         mismatches.append(f"Divisional Status is '{div_label}' (expected Success)")
 
     trail.append(
-        f"Found in {divisional_db_name}.payments (best date-matched row) but verification failed — "
+        f"Found in {divisional_db_name}.payments (matched transaction row) but verification failed — "
         + ", ".join(mismatches)
     )
     return _build_response(
@@ -1084,10 +1113,8 @@ async def _process_full_pipeline(
             #       complaint email address once testing is complete.
             feedback_sent = await sender_service.send_mirrored_reply(
                 recipient_email=settings.IMAP_EMAIL,  # currently: preyankaranisarkar@gmail.com
-
-            # feedback_sent = await sender_service.send_mirrored_reply(
-            #     recipient_email=sender,  # reply to the original complaint sender
-            
+                # feedback_sent = await sender_service.send_mirrored_reply(
+                #     recipient_email=sender,  # reply to the original complaint sender
                 subject=reply_subject,
                 raw_rows=raw_rows,
                 feedbacks=feedbacks,
@@ -1201,15 +1228,9 @@ async def unread_complaints_endpoint(limit: int = Query(20, ge=1, le=100)):
                     email_service.delete_attachments(attachment_paths)
                 continue
 
-            gateway = _detect_gateway(from_email, subject, body)
-            # Use _extract_transaction_items to support Excel attachments + HTML fallback
-            raw_rows = _extract_transaction_items(mail)
-            tx_rows = [_to_complaint_transaction(r, gateway) for r in raw_rows]
-            tx_rows = [
-                t
-                for t in tx_rows
-                if t.transaction_id or t.mutation_invoice_no or t.amount is not None
-            ]
+            # _extract_transaction_items handles Excel attachments and HTML fallback;
+            # unpack the full tuple (gateway supersedes the one computed above).
+            _, _, gateway, tx_rows, _ = _extract_transaction_items(mail)
 
             # Clean up temp attachment files now that rows have been extracted
             if attachment_paths:
