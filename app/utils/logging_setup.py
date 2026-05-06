@@ -28,7 +28,11 @@ def setup_logging():
     file_handler.setLevel(getattr(logging, settings.LOG_LEVEL))
 
     # Console handler
-    console_handler = logging.StreamHandler()
+    import sys
+
+    console_handler = logging.StreamHandler(
+        stream=open(sys.stdout.fileno(), mode="w", encoding="utf-8", closefd=False)
+    )
     console_handler.setLevel(getattr(logging, settings.LOG_LEVEL))
 
     # Formatter

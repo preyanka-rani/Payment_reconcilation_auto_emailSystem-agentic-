@@ -1008,7 +1008,7 @@ def _reconcile_transaction(
                 f"for application_id={application_id}, but none matched "
                 f"transaction_id={pg_payment.get('transaction_id')!r} "
                 # f"(divisional transaction IDs found: {found_ids}) — "
-                "transaction ID mismatch → Status Failed"
+                "transaction ID mismatch -> Status Failed"
             )
             return _build_response(
                 status="Failed",

@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     CLUSTER2_DB_PASSWORD: Optional[str] = None
 
     # Cluster 4 / Court Fee DB: mutationpublic_ext (172.16.49.230)
+    COURT_FEE_DB_NAME: str = "mutationpublic_ext"
     COURT_FEE_DB_HOST: Optional[str] = None
     COURT_FEE_DB_PORT: Optional[int] = None
     COURT_FEE_DB_USER: Optional[str] = None
