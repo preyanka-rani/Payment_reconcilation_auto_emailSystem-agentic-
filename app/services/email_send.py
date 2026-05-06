@@ -301,12 +301,12 @@ class EmailSendService:
                 <div class="signature">
                     <p><strong>Thanks &amp; Regards:</strong></p>
                     <p>-------------------------------</p>
-                    <p>Mir Didarul Haque</p>
-                    <p>Senior SQA Engineer</p>
+                    <p>Preyanka Rani</p>
+                    <p>Machine Learning Engineer</p>
                     <p>Business Automation Ltd (Pallabi Office)</p>
                     <p>4-Sujat Nagar, Sujat Mansion, Level 6,</p>
                     <p>Pallabi, Mirpur 12, Dhaka - 1216.</p>
-                    <p>Mobile: +88 01717 001 851</p>
+                    <p>Mobile: +88 01755396905</p>
                     <p style="margin-top: 12px; color: #666; font-size: 12px;">
                         This is an automated email generated on {self._get_current_date()}.
                     </p>
@@ -510,12 +510,12 @@ class EmailSendService:
   <div class="signature">
     <p><strong>Thanks &amp; Regards:</strong></p>
     <p>-------------------------------</p>
-    <p>Mir Didarul Haque</p>
-    <p>Senior SQA Engineer</p>
+    <p>Preyanka Rani</p>
+    <p>Machine Learning Engineer</p>
     <p>Business Automation Ltd (Pallabi Office)</p>
     <p>4-Sujat Nagar, Sujat Mansion, Level 6,</p>
     <p>Pallabi, Mirpur 12, Dhaka - 1216.</p>
-    <p>Mobile: +88 01717 001 851</p>
+    <p>Mobile: +88 01755396905</p>
     <p style="margin-top:12px;color:#666;font-size:12px;">
       This is an automated email generated on {current_date}.
     </p>
