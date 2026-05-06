@@ -77,6 +77,11 @@ CLUSTER2_DIVISIONAL_DBS: set[str] = {
     "mutation_mymensingh",
 }
 
+# Court fee payment amount (TK). Payments of exactly this amount are verified
+# against mutationpublic_ext.court_fee_details (Cluster 4, 172.16.49.230)
+# instead of the divisional payments table.
+COURT_FEE_AMOUNT = 20.0
+
 
 def _get_divisional_db_name(division_id: str | None) -> str:
     """Return the MySQL database name for a given division_id string."""
@@ -431,6 +436,11 @@ def _query_mysql_one(
         port = int(settings.PG_SERVICE_DB_PORT or 3306)
         user = settings.PG_SERVICE_DB_USER
         password = settings.PG_SERVICE_DB_PASSWORD
+    elif database == settings.COURT_FEE_DB_NAME:
+        host = settings.COURT_FEE_DB_HOST
+        port = int(settings.COURT_FEE_DB_PORT or 3306)
+        user = settings.COURT_FEE_DB_USER
+        password = settings.COURT_FEE_DB_PASSWORD
     elif database and database.startswith("mutation_"):
         host, port, user, password = _get_divisional_cluster_params(database)
     else:
@@ -470,6 +480,11 @@ def _query_mysql_many(
         port = int(settings.PG_SERVICE_DB_PORT or 3306)
         user = settings.PG_SERVICE_DB_USER
         password = settings.PG_SERVICE_DB_PASSWORD
+    elif database == settings.COURT_FEE_DB_NAME:
+        host = settings.COURT_FEE_DB_HOST
+        port = int(settings.COURT_FEE_DB_PORT or 3306)
+        user = settings.COURT_FEE_DB_USER
+        password = settings.COURT_FEE_DB_PASSWORD
     elif database and database.startswith("mutation_"):
         host, port, user, password = _get_divisional_cluster_params(database)
     else:
@@ -872,6 +887,68 @@ def _reconcile_transaction(
         divisional_db_name,
     )
 
+    # ── Step 3 (court fee variant): mutationpublic_ext.court_fee_details ──────────
+    # If the amount is exactly 20 TK, this is a court fee payment. Per the process
+    # document, the authoritative source for court fees is the mutationpublic_ext
+    # database (Cluster 4, 172.16.49.230). The divisional DB may or may not hold a
+    # record for court fee payments and is NOT checked for this case.
+    # Success condition: court_fee_details.status IN (1, 2).
+    pg_amount = _to_float(pg_payment.get("amount"))
+    if pg_amount is not None and abs(pg_amount - COURT_FEE_AMOUNT) < 0.01:
+        logger.info(
+            "[reconcile-transaction] Step 3 (court fee) | 20 TK payment | application_id=%s",
+            application_id,
+        )
+        if not application_id:
+            trail.append(
+                "Court fee payment (20 TK) detected but application_id could not be parsed "
+                "from client_unique_id — cannot verify in mutationpublic_ext.court_fee_details"
+            )
+            return _build_response(
+                status="Hold",
+                source="mutationpublic_ext.court_fee_details",
+                trail_steps=trail,
+                manual_review=True,
+            )
+
+        court_fee_row = _query_mysql_one(
+            "SELECT id, status FROM court_fee_details WHERE id = %s LIMIT 1",
+            (application_id,),
+            database=settings.COURT_FEE_DB_NAME,
+        )
+        logger.info(
+            "[reconcile-transaction] Step 3 (court fee) result | court_fee_row=%s",
+            court_fee_row,
+        )
+
+        if court_fee_row and court_fee_row.get("status") in (1, 2):
+            trail.append(
+                f"Court fee payment (20 TK): Found in mutationpublic_ext.court_fee_details "
+                f"(id={application_id}, status={court_fee_row.get('status')}) — Success"
+            )
+            return _build_response(
+                status="Success",
+                source="mutationpublic_ext.court_fee_details",
+                trail_steps=trail,
+            )
+
+        if court_fee_row:
+            court_status = court_fee_row.get("status")
+            trail.append(
+                f"Court fee payment (20 TK): Found in mutationpublic_ext.court_fee_details "
+                f"(id={application_id}) but status={court_status!r} is not Success (expected 1 or 2)"
+            )
+        else:
+            trail.append(
+                f"Court fee payment (20 TK): Not found in mutationpublic_ext.court_fee_details "
+                f"(id={application_id})"
+            )
+        return _build_response(
+            status="Failed",
+            source="mutationpublic_ext.court_fee_details",
+            trail_steps=trail,
+        )
+
     # ── Step 3: Divisional DB payments ───────────────────────────────
     # Fetch ALL rows for this application_id (no LIMIT), then pick the row
     # whose request_date is closest to pg_payments.created_at.  This prevents
@@ -989,7 +1066,7 @@ def _reconcile_transaction(
             manual_review=True,
         )
 
-# Full match → Success (amount, date, status, and transaction_id all correct)
+    # Full match → Success (amount, date, status, and transaction_id all correct)
     if divisional_status == 1 and amount_ok and date_ok:
         trail.append(
             f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Transaction ID OK, Status: {div_label})"
