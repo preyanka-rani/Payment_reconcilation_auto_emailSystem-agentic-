@@ -62,7 +62,7 @@ class Settings(BaseSettings):
 
     # FastAPI
     API_HOST: str = "0.0.0.0"
-    API_PORT: int = 8000
+    API_PORT: int = 8084
     API_DEBUG: bool = False
     API_WORKERS: int = 4
 

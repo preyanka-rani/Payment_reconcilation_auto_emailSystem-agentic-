@@ -454,6 +454,7 @@ def _query_mysql_one(
         user=user,
         password=password,
         database=database,
+        connection_timeout=10,
     )
     cursor = None
     try:
@@ -500,6 +501,7 @@ def _query_mysql_many(
         user=user,
         password=password,
         database=database,
+        connection_timeout=10,
     )
     cursor = None
     try:

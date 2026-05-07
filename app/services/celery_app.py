@@ -17,6 +17,7 @@ celery_app = Celery("payment_reconciliation")
 celery_app.conf.update(
     broker_url=settings.CELERY_BROKER_URL,
     result_backend=settings.CELERY_RESULT_BACKEND,
+    include=["app.services.tasks"],
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",

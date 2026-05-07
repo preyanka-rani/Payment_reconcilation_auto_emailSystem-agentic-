@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Environment & secrets
+.env
+.env.*
+
+# Version control
+.git/
+.gitignore
+.gitattributes
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build / dist
+dist/
+build/
+*.egg-info/
+
+# Test artifacts
+.pytest_cache/
+tests/
+htmlcov/
+.coverage
+coverage.xml
+
+# Local databases & logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
