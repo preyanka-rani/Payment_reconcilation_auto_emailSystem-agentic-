@@ -3,6 +3,7 @@ Celery configuration for async email processing
 """
 
 from celery import Celery
+from celery.schedules import crontab
 from app.utils.config import get_settings
 import logging
 
@@ -29,5 +30,14 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     worker_max_tasks_per_child=1000,
 )
+
+# Periodic task schedule (Celery Beat)
+celery_app.conf.beat_schedule = {
+    # TODO: change back to crontab(minute="*/30") after testing
+    "auto-full-pipeline-every-30-min": {
+        "task": "tasks.auto_full_pipeline",
+        "schedule": crontab(minute="*/30"),  # every 30 minutes
+    },
+}
 
 logger.info("Celery configured successfully")

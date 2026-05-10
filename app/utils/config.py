@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     API_DEBUG: bool = False
     API_WORKERS: int = 4
 
+    # Automation
+    PIPELINE_EMAIL_LIMIT: int = 10  # max emails per scheduled run
+
     # Logging
     LOG_LEVEL: str = "INFO"
     LOG_FILE: str = "logs/payment_reconciliation.log"

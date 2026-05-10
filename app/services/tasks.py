@@ -128,6 +128,51 @@ def fetch_recent_emails_task(self, hours: int = 1):
         raise self.retry(exc=exc)
 
 
+@celery_app.task(
+    bind=True,
+    max_retries=2,
+    default_retry_delay=120,
+    name="tasks.auto_full_pipeline",
+)
+def auto_full_pipeline_task(self, limit: int = None):
+    """
+    Scheduled task: fetch unread complaint emails, reconcile every transaction,
+    send reply emails with results, and mark emails as read.
+
+    Triggered automatically by Celery Beat every 30 minutes.
+    Can also be triggered manually via POST /api/email/fetch.
+    """
+    import asyncio
+    from app.utils.config import get_settings as _get_settings
+
+    # Late import to avoid circular dependency (routes imports tasks at module level)
+    from app.api.routes import _process_full_pipeline
+
+    _settings = _get_settings()
+    effective_limit = limit if limit is not None else _settings.PIPELINE_EMAIL_LIMIT
+
+    try:
+        logger.info("[auto-pipeline] Scheduled run started | limit=%s", effective_limit)
+        result = asyncio.run(
+            _process_full_pipeline(
+                recipient_email=_settings.IMAP_EMAIL,
+                limit=effective_limit,
+            )
+        )
+        summary = {
+            "emails_fetched": result.fetched_emails_count,
+            "transactions_processed": result.processed_transactions_count,
+            "reply_emails_sent": result.feedback_emails_sent,
+            "errors": result.errors,
+        }
+        logger.info("[auto-pipeline] Completed | %s", summary)
+        return summary
+
+    except Exception as exc:
+        logger.error("[auto-pipeline] Failed: %s", exc)
+        raise self.retry(exc=exc, countdown=120)
+
+
 @celery_app.task(name="tasks.health_check")
 def health_check_task():
     """Simple health check task"""
