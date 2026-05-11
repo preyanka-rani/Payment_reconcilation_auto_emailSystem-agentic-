@@ -826,10 +826,23 @@ def _reconcile_transaction(
                 "Found in pg_payments_history "
                 "(payment was processed but no active pg_payments record — possible refund or duplicate)"
             )
+            return _build_response(status="Failed", source="not_found", trail_steps=trail)
         else:
             trail.append("Not in pg_payments_history — no record found in any table")
-        return _build_response(status="Failed", source="not_found", trail_steps=trail)
-
+            
+            # --- New Rule: LSG BKash Payment Check ---
+            # If the invoice number is more than 10 digits, keep it on Hold
+            if invoice_no and len(str(invoice_no).strip()) > 10:
+                trail.append("LSG BKash payment so hold on")
+                return _build_response(
+                    status="Hold", 
+                    source="not_found", 
+                    trail_steps=trail, 
+                    manual_review=True
+                )
+            else:
+                # If it is a regular 10-digit (or less) invoice, mark as Failed directly
+                return _build_response(status="Failed", source="not_found", trail_steps=trail)
     pg_tx_id = pg_payment.get("transaction_id")
     pg_status = pg_payment.get("status")
     cuid = pg_payment.get("client_unique_id") or ""
