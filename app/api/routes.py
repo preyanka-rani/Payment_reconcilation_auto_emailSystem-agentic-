@@ -1013,14 +1013,49 @@ def _reconcile_transaction(
     if not divisional_payment:
         if divisional_rows:
             # Divisional records exist for this application but none carries the expected
-            # transaction_id. Per PDF Step 3: if the transaction was successful under a
-            # different transaction ID (on a different date or time), it is considered Failed.
-            found_ids = [str(r.get("transaction_id", "")) for r in divisional_rows]
+            # transaction_id. Per PDF Step 3 this is normally Failed. However, Case 2
+            # applies a softer rule: if this client_unique_id has only ONE payment attempt
+            # in pg_payments AND that attempt is a Success, the mismatch is most likely a
+            # server/API sync glitch (the transaction_id never propagated to the divisional
+            # DB). In that case we hold for manual review instead of marking Failed.
+            attempt_count = 0
+            if cuid:
+                attempt_rows = _query_mysql_many(
+                    "SELECT id FROM pg_payments WHERE client_unique_id = %s",
+                    (cuid,),
+                    database=settings.PG_SERVICE_DB_NAME,
+                )
+                attempt_count = len(attempt_rows)
+            logger.info(
+                "[reconcile-transaction] Case 2 check | client_unique_id=%s | attempt_count=%s",
+                cuid,
+                attempt_count,
+            )
+
+            if attempt_count == 1 and pg_has_success_status:
+                # Case 2: Single attempt, PG Success, divisional transaction_id mismatch.
+                # Very likely a sync glitch — hold for manual review instead of failing.
+                trail.append(
+                    f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
+                    f"for application_id={application_id}, but transaction_id "
+                    f"{pg_payment.get('transaction_id')!r} did not match any divisional record. "
+                    f"However, pg_payments shows only 1 payment attempt for this application "
+                    f"(client_unique_id={cuid!r}) and it is a Success. "
+                    "This is likely a server/API sync issue where the transaction_id was not "
+                    "propagated to the divisional DB. Requires manual review ."
+                )
+                return _build_response(
+                    status="Hold",
+                    source="divisional_db.payments",
+                    trail_steps=trail,
+                    manual_review=True,
+                )
+
+            # Multiple attempts or PG status not confirmed — strict rule applies: Failed.
             trail.append(
                 f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
                 f"for application_id={application_id}, but none matched "
                 f"transaction_id={pg_payment.get('transaction_id')!r} "
-                # f"(divisional transaction IDs found: {found_ids}) — "
                 "transaction ID mismatch -> Status Failed"
             )
             return _build_response(
