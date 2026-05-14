@@ -82,8 +82,6 @@ dmypy.json
 
 Doccumentations
 payment_reconciliation.db
-docker-compose.yml
-Dockerfile
 Payment Reconciliation Process.pdf
 Payment Reconciliation Process2.docx
 Payment Reconciliation Process.md
