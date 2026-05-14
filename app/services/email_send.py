@@ -54,9 +54,15 @@ class EmailSendService:
             message.attach(part)
 
             # Send via SMTP
+            # Port 465 = implicit SSL/TLS; port 587 = STARTTLS
+            _use_tls = self.smtp_port == 465
             async with aiosmtplib.SMTP(
-                hostname=self.smtp_server, port=self.smtp_port
+                hostname=self.smtp_server,
+                port=self.smtp_port,
+                use_tls=_use_tls,
             ) as smtp:
+                if self.smtp_port == 587:
+                    await smtp.starttls()
                 await smtp.login(self.smtp_email, self.smtp_password)
                 await smtp.send_message(message)
 
@@ -384,9 +390,15 @@ class EmailSendService:
 
             message.attach(MIMEText(body_html, "html"))
 
+            # Port 465 = implicit SSL/TLS; port 587 = STARTTLS
+            _use_tls = self.smtp_port == 465
             async with aiosmtplib.SMTP(
-                hostname=self.smtp_server, port=self.smtp_port
+                hostname=self.smtp_server,
+                port=self.smtp_port,
+                use_tls=_use_tls,
             ) as smtp:
+                if self.smtp_port == 587:
+                    await smtp.starttls()
                 await smtp.login(self.smtp_email, self.smtp_password)
                 await smtp.send_message(message)
 
