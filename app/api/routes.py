@@ -1190,10 +1190,10 @@ async def _process_full_pipeline(
             )
             # TODO: Change recipient_email to `sender` to reply to the original
             #       complaint email address once testing is complete.
+            # feedback_sent = await sender_service.send_mirrored_reply(
+            #     recipient_email=settings.IMAP_EMAIL,  # currently: preyankaranisarkar@gmail.com
             feedback_sent = await sender_service.send_mirrored_reply(
-                recipient_email=settings.IMAP_EMAIL,  # currently: preyankaranisarkar@gmail.com
-                # feedback_sent = await sender_service.send_mirrored_reply(
-                #     recipient_email=sender,  # reply to the original complaint sender
+                recipient_email=sender,  # reply to the original complaint sender
                 subject=reply_subject,
                 raw_rows=raw_rows,
                 feedbacks=feedbacks,
