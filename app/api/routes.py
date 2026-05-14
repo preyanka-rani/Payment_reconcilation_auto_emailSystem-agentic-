@@ -828,10 +828,27 @@ def _reconcile_transaction(
                 "Found in pg_payments_history "
                 "(payment was processed but no active pg_payments record — possible refund or duplicate)"
             )
+            return _build_response(
+                status="Failed", source="not_found", trail_steps=trail
+            )
         else:
             trail.append("Not in pg_payments_history — no record found in any table")
-        return _build_response(status="Failed", source="not_found", trail_steps=trail)
 
+            # --- New Rule: LSG BKash Payment Check ---
+            # If the invoice number is more than 10 digits, keep it on Hold
+            if invoice_no and len(str(invoice_no).strip()) > 10:
+                trail.append("LSG BKash payment so hold on")
+                return _build_response(
+                    status="Hold",
+                    source="not_found",
+                    trail_steps=trail,
+                    manual_review=True,
+                )
+            else:
+                # If it is a regular 10-digit (or less) invoice, mark as Failed directly
+                return _build_response(
+                    status="Failed", source="not_found", trail_steps=trail
+                )
     pg_tx_id = pg_payment.get("transaction_id")
     pg_status = pg_payment.get("status")
     cuid = pg_payment.get("client_unique_id") or ""
@@ -850,7 +867,10 @@ def _reconcile_transaction(
             manual_review=True,
         )
 
-    # PDF: status must be 1 (Success) to proceed
+    # PDF: status must be 1 (Success) to proceed.
+    # Case 3: if this attempt failed, check whether the same client_unique_id has
+    # another successful attempt that is also confirmed in the divisional DB.
+    # If so, report Failed with a note that the user already succeeded via another tx.
     if pg_status != 1:
         STATUS_LABELS = {0: "Pending", 2: "Processing", -1: "Failed", -2: "Reversed"}
         label = STATUS_LABELS.get(pg_status, f"Status={pg_status}")
@@ -858,6 +878,64 @@ def _reconcile_transaction(
             f"Found in pg_payments but payment status is not Success ({label}) — "
             "payment was not completed successfully"
         )
+
+        # Case 3: look for another successful attempt for the same application.
+        alt_success_tx_id: str | None = None
+        if cuid:
+            logger.info(
+                "[reconcile-transaction] | checking other attempts | client_unique_id=%s",
+                cuid,
+            )
+            other_success_rows = _query_mysql_many(
+                """
+                SELECT transaction_id, client_unique_id
+                FROM pg_payments
+                WHERE client_unique_id = %s
+                  AND status = 1
+                  AND transaction_id != %s
+                """,
+                (cuid, tx_id),
+                database=settings.PG_SERVICE_DB_NAME,
+            )
+            logger.info(
+                "[reconcile-transaction] | other successful pg_payments rows=%s",
+                len(other_success_rows),
+            )
+
+            # For each alternative success, verify it also reached the divisional DB.
+            for alt_row in other_success_rows:
+                alt_tx = alt_row.get("transaction_id", "")
+                if not alt_tx:
+                    continue
+                alt_cuid = alt_row.get("client_unique_id", "") or cuid
+                _, alt_app_id, alt_div_db = _parse_client_unique_id(alt_cuid)
+                if not alt_app_id:
+                    continue
+                div_confirm = _query_mysql_one(
+                    """
+                    SELECT transaction_id FROM payments
+                    WHERE application_id = %s
+                      AND transaction_id = %s
+                    LIMIT 1
+                    """,
+                    (alt_app_id, alt_tx),
+                    database=alt_div_db,
+                )
+                logger.info(
+                    "[reconcile-transaction] | divisional check | alt_tx=%s | confirmed=%s",
+                    alt_tx,
+                    div_confirm is not None,
+                )
+                if div_confirm:
+                    alt_success_tx_id = alt_tx
+                    break
+
+        if alt_success_tx_id:
+            trail.append(
+                f"This transaction ({tx_id!r}) is Failed, but the user already "
+                f"succeeded using another transaction ({alt_success_tx_id!r}) which is "
+                "confirmed in both pg_payments and the divisional DB."
+            )
         return _build_response(
             status="Failed", source="pg_service.pg_payments", trail_steps=trail
         )
@@ -1002,14 +1080,49 @@ def _reconcile_transaction(
     if not divisional_payment:
         if divisional_rows:
             # Divisional records exist for this application but none carries the expected
-            # transaction_id. Per PDF Step 3: if the transaction was successful under a
-            # different transaction ID (on a different date or time), it is considered Failed.
-            found_ids = [str(r.get("transaction_id", "")) for r in divisional_rows]
+            # transaction_id. Per PDF Step 3 this is normally Failed. However, Case 2
+            # applies a softer rule: if this client_unique_id has only ONE payment attempt
+            # in pg_payments AND that attempt is a Success, the mismatch is most likely a
+            # server/API sync glitch (the transaction_id never propagated to the divisional
+            # DB). In that case we hold for manual review instead of marking Failed.
+            attempt_count = 0
+            if cuid:
+                attempt_rows = _query_mysql_many(
+                    "SELECT id FROM pg_payments WHERE client_unique_id = %s",
+                    (cuid,),
+                    database=settings.PG_SERVICE_DB_NAME,
+                )
+                attempt_count = len(attempt_rows)
+            logger.info(
+                "[reconcile-transaction] Case 2 check | client_unique_id=%s | attempt_count=%s",
+                cuid,
+                attempt_count,
+            )
+
+            if attempt_count == 1 and pg_has_success_status:
+                # Case 2: Single attempt, PG Success, divisional transaction_id mismatch.
+                # Very likely a sync glitch — hold for manual review instead of failing.
+                trail.append(
+                    f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
+                    f"for application_id={application_id}, but transaction_id "
+                    f"{pg_payment.get('transaction_id')!r} did not match any divisional record. "
+                    f"However, pg_payments shows only 1 payment attempt for this application "
+                    f"(client_unique_id={cuid!r}) and it is a Success. "
+                    "This is likely a server/API sync issue where the transaction_id was not "
+                    "propagated to the divisional DB. Requires manual review ."
+                )
+                return _build_response(
+                    status="Hold",
+                    source="divisional_db.payments",
+                    trail_steps=trail,
+                    manual_review=True,
+                )
+
+            # Multiple attempts or PG status not confirmed — strict rule applies: Failed.
             trail.append(
                 f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
                 f"for application_id={application_id}, but none matched "
                 f"transaction_id={pg_payment.get('transaction_id')!r} "
-                # f"(divisional transaction IDs found: {found_ids}) — "
                 "transaction ID mismatch -> Status Failed"
             )
             return _build_response(
