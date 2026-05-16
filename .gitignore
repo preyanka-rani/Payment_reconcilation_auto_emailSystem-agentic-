@@ -79,6 +79,7 @@ htmlcov/
 .mypy_cache/
 .dmypy.json
 dmypy.json
+service.txt
 
 Doccumentations
 Payment Reconciliation Process.pdf
