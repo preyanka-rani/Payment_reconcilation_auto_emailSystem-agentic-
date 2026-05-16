@@ -10,6 +10,8 @@ from app.utils.config import get_settings
 from typing import Dict, Optional
 import asyncio
 import html
+import imaplib
+import time
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -65,6 +67,11 @@ class EmailSendService:
                     await smtp.starttls()
                 await smtp.login(self.smtp_email, self.smtp_password)
                 await smtp.send_message(message)
+
+            # Save a copy to the Sent folder so the mailbox shows a record
+            await asyncio.get_event_loop().run_in_executor(
+                None, self._save_to_sent_folder, message
+            )
 
             logger.info(f"Feedback email sent to {recipient_email}")
             return True
@@ -402,6 +409,11 @@ class EmailSendService:
                 await smtp.login(self.smtp_email, self.smtp_password)
                 await smtp.send_message(message)
 
+            # Save a copy to the Sent folder so the mailbox shows a record
+            await asyncio.get_event_loop().run_in_executor(
+                None, self._save_to_sent_folder, message
+            )
+
             logger.info(
                 "Mirrored reply sent | to=%s | rows=%s | in_reply_to=%s",
                 recipient_email,
@@ -438,6 +450,45 @@ class EmailSendService:
                 remarks or [], gateway, in_reply_to, references,
             )
         )
+
+    def _save_to_sent_folder(self, message) -> None:
+        """
+        Save a copy of a sent message to the IMAP Sent folder so the mailbox
+        shows a record of every reply dispatched by the system.
+
+        Uses IMAP APPEND — non-critical, failures are logged as warnings only.
+        """
+        try:
+            imap = imaplib.IMAP4_SSL(settings.IMAP_SERVER, settings.IMAP_PORT)
+            imap.login(settings.IMAP_EMAIL, settings.IMAP_PASSWORD)
+
+            sent_folder = settings.IMAP_SENT_FOLDER
+            msg_bytes = message.as_bytes()
+
+            # Try configured Sent folder; fall back to common Zimbra alternatives
+            folders_to_try = [sent_folder, "Sent", "Sent Items", "Sent Messages", "INBOX.Sent"]
+            appended = False
+            for folder in folders_to_try:
+                try:
+                    result = imap.append(
+                        folder,
+                        "\\Seen",
+                        imaplib.Time2Internaldate(time.time()),
+                        msg_bytes,
+                    )
+                    if result[0] == "OK":
+                        logger.info("Saved sent copy to IMAP folder: %s", folder)
+                        appended = True
+                        break
+                except Exception:
+                    continue
+
+            if not appended:
+                logger.warning("Could not save to any Sent folder; tried: %s", folders_to_try)
+
+            imap.logout()
+        except Exception as e:
+            logger.warning("_save_to_sent_folder failed (non-critical): %s", e)
 
     def _build_mirrored_body(
         self, raw_rows: list, feedbacks: list, remarks: list = None, gateway: str = ""

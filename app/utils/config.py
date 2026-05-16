@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     IMAP_EMAIL: str = ""
     IMAP_PASSWORD: str = ""
     IMAP_INBOX: str = "INBOX"
+    IMAP_SENT_FOLDER: str = "Sent"
 
     # SMTP (Email Sending)
     SMTP_SERVER: str = "smtp.gmail.com"
