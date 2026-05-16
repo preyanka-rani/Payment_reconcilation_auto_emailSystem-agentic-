@@ -940,20 +940,32 @@ def _reconcile_transaction(
 
     trail.append("Found in pg_payments (Status: Success)")
 
-    # Step 2.1: Cross-check success via client_unique_id
+# Step 2.1 & 2.2: Check success and count total attempts via client_unique_id
     pg_has_success_status = True
+    pg_attempt_count = 0  # default 0
+    
     if cuid:
         logger.info(
-            "[reconcile-transaction] Step 2.1 | client_unique_id check | %s", cuid
+            "[reconcile-transaction] Step 2.1 & 2.2 | client_unique_id check | %s", cuid
         )
-        success_row = _query_mysql_one(
-            "SELECT 1 AS found FROM pg_payments WHERE client_unique_id = %s AND status = 1 LIMIT 1",
+        
+        attempt_rows = _query_mysql_many(
+            "SELECT id, status FROM pg_payments WHERE client_unique_id = %s",
             (cuid,),
             database=settings.PG_SERVICE_DB_NAME,
         )
-        pg_has_success_status = bool(success_row)
+        
+        pg_attempt_count = len(attempt_rows)
+        pg_has_success_status = any(r.get("status") == 1 for r in attempt_rows)
+        
+        trail.append(
+            f"Found {pg_attempt_count} record(s) in pg_payments for "
+            f"client_unique_id={cuid!r}"
+        )
+        
         logger.info(
-            "[reconcile-transaction] Step 2.1 result | pg_has_success_status=%s",
+            "[reconcile-transaction] Step 2.2 result | attempt_count=%s | pg_has_success_status=%s",
+            pg_attempt_count,
             pg_has_success_status,
         )
 
@@ -964,7 +976,6 @@ def _reconcile_transaction(
         application_id,
         divisional_db_name,
     )
-
     # ── Step 3 (court fee variant): mutationpublic_ext.court_fee_details ──────────
     # If the amount is exactly 20 TK, this is a court fee payment. Per the process
     # document, the authoritative source for court fees is the mutationpublic_ext
@@ -1083,21 +1094,14 @@ def _reconcile_transaction(
             # in pg_payments AND that attempt is a Success, the mismatch is most likely a
             # server/API sync glitch (the transaction_id never propagated to the divisional
             # DB). In that case we hold for manual review instead of marking Failed.
-            attempt_count = 0
-            if cuid:
-                attempt_rows = _query_mysql_many(
-                    "SELECT id FROM pg_payments WHERE client_unique_id = %s",
-                    (cuid,),
-                    database=settings.PG_SERVICE_DB_NAME,
-                )
-                attempt_count = len(attempt_rows)
             logger.info(
                 "[reconcile-transaction] Case 2 check | client_unique_id=%s | attempt_count=%s",
                 cuid,
-                attempt_count,
+                pg_attempt_count,
             )
 
-            if attempt_count == 1 and pg_has_success_status:
+            if pg_attempt_count == 1 and pg_has_success_status:
+
                 # Case 2: Single attempt, PG Success, divisional transaction_id mismatch.
                 # Very likely a sync glitch — hold for manual review instead of failing.
                 trail.append(
