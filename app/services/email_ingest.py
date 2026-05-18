@@ -135,6 +135,7 @@ class EmailIngestService:
             "message_id": raw_msg_id,  # e.g. <abc123@mail.gmail.com>
             "from": msg.from_,
             "to": msg.to,
+            "cc": msg.cc,  # tuple of CC addresses (may be empty)
             "subject": msg.subject,
             "date": msg.date,
             "body": msg.html or msg.text,

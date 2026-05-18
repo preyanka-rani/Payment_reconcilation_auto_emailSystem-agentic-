@@ -1252,6 +1252,13 @@ async def _process_full_pipeline(
         original_message_id = mail.get(
             "message_id", ""
         )  # RFC-2822 Message-ID for threading
+        # Collect CC addresses for Reply All behaviour
+        cc_raw = mail.get("cc") or ()
+        cc_emails = [
+            _extract_email_address(addr)
+            for addr in cc_raw
+            if _extract_email_address(addr)
+        ]
         sender, subject, gateway, transactions, raw_rows = _extract_transaction_items(
             mail
         )
@@ -1318,6 +1325,7 @@ async def _process_full_pipeline(
                 gateway=gateway,
                 in_reply_to=original_message_id,
                 references=original_message_id,
+                cc_emails=cc_emails,  # Reply All — include original CC recipients
             )
 
             if feedback_sent:

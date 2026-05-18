@@ -376,6 +376,7 @@ class EmailSendService:
         gateway: str = "",
         in_reply_to: str = "",
         references: str = "",
+        cc_emails: list = None,
     ) -> bool:
         """
         Send a feedback email that mirrors the original complaint table exactly,
@@ -383,6 +384,7 @@ class EmailSendService:
         reconciliation explanation.
 
         Sets In-Reply-To and References so the reply appears in the same thread.
+        Sends CC to all original CC recipients (Reply All behaviour).
         """
         try:
             body_html = self._build_mirrored_body(raw_rows, feedbacks, remarks or [], gateway)
@@ -391,11 +393,16 @@ class EmailSendService:
             message["Subject"] = subject
             message["From"] = f"{self.from_name} <{self.smtp_email}>"
             message["To"] = recipient_email
+            if cc_emails:
+                message["Cc"] = ", ".join(cc_emails)
             if in_reply_to:
                 message["In-Reply-To"] = in_reply_to
                 message["References"] = references or in_reply_to
 
             message.attach(MIMEText(body_html, "html"))
+
+            # All recipients for SMTP RCPT TO (To + CC)
+            all_recipients = [recipient_email] + (cc_emails or [])
 
             # Port 465 = implicit SSL/TLS; port 587 = STARTTLS
             _use_tls = self.smtp_port == 465
@@ -407,7 +414,7 @@ class EmailSendService:
                 if self.smtp_port == 587:
                     await smtp.starttls()
                 await smtp.login(self.smtp_email, self.smtp_password)
-                await smtp.send_message(message)
+                await smtp.send_message(message, recipients=all_recipients)
 
             # Save a copy to the Sent folder so the mailbox shows a record
             await asyncio.get_event_loop().run_in_executor(
@@ -436,6 +443,7 @@ class EmailSendService:
         gateway: str = "",
         in_reply_to: str = "",
         references: str = "",
+        cc_emails: list = None,
     ) -> bool:
         """Synchronous wrapper for send_mirrored_reply."""
         try:
@@ -448,6 +456,7 @@ class EmailSendService:
             self.send_mirrored_reply(
                 recipient_email, subject, raw_rows, feedbacks,
                 remarks or [], gateway, in_reply_to, references,
+                cc_emails or [],
             )
         )
 
