@@ -6,6 +6,8 @@ import os
 import html
 import logging
 import re
+import threading
+import time
 from datetime import datetime
 from typing import Dict, List
 
@@ -13,6 +15,8 @@ import pandas as pd
 from app.utils.excel_parser import extract_rows_from_excel, is_excel_attachment
 
 import mysql.connector
+from mysql.connector import pooling
+from mysql.connector.errors import InterfaceError, OperationalError
 from fastapi import APIRouter, HTTPException, Depends, Query
 from app.api.schemas import (
     ComplaintEmailResponse,
@@ -421,6 +425,125 @@ def _get_divisional_cluster_params(db_name: str) -> tuple:
     )
 
 
+# ──────────────────────────────────────────────────────────────────────
+# MySQL connection pool + retry helpers
+# ──────────────────────────────────────────────────────────────────────
+# One pool per logical (host, port, user, database) tuple, lazily created
+# and shared across requests. A single reconciliation pipeline can issue
+# hundreds of queries; opening a fresh TCP+handshake per query floods the
+# MySQL server (and any upstream firewall/NAT) and is the root cause of
+# `Lost connection to MySQL server at 'reading initial communication packet'`.
+
+_POOL_REGISTRY: Dict[str, "pooling.MySQLConnectionPool"] = {}
+_POOL_LOCK = threading.Lock()
+_POOL_SIZE = 8
+
+# MySQL client error codes that are safe to retry on a fresh connection.
+#   2013 = CR_SERVER_LOST      (server has gone away / connection lost)
+#   2003 = CR_CONN_HOST_ERROR  (can't connect to server)
+#   1040 = ER_CON_COUNT_ERROR  (too many connections)
+# InterfaceError is always retried — it means the underlying socket died.
+_RETRYABLE_ERRNOS = {2013, 2003, 1040}
+_RETRY_BACKOFF_SECS = (0.5, 1.0, 2.0)  # 3 retries total: 0.5s, 1s, 2s
+
+
+def _resolve_mysql_target(database: str) -> tuple:
+    """Return (host, port, user, password) for the given logical database name."""
+    if database == settings.PG_SERVICE_DB_NAME:
+        return (
+            settings.PG_SERVICE_DB_HOST,
+            int(settings.PG_SERVICE_DB_PORT or 3306),
+            settings.PG_SERVICE_DB_USER,
+            settings.PG_SERVICE_DB_PASSWORD,
+        )
+    if database == settings.COURT_FEE_DB_NAME:
+        return (
+            settings.COURT_FEE_DB_HOST,
+            int(settings.COURT_FEE_DB_PORT or 3306),
+            settings.COURT_FEE_DB_USER,
+            settings.COURT_FEE_DB_PASSWORD,
+        )
+    if database and database.startswith("mutation_"):
+        return _get_divisional_cluster_params(database)
+    raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
+
+
+def _safe_pool_name(host: str, port: int, user: str, database: str) -> str:
+    """
+    Return a pool name that satisfies mysql.connector's validator.
+
+    The connector only allows letters, digits, underscores and periods in
+    pool names — it rejects ':' and '@' (and any other punctuation). Since
+    our registry key embeds host/port/user/database, we sanitize the user
+    string and join the parts with underscores.
+    """
+    safe_user = re.sub(r"[^A-Za-z0-9_.]", "_", user or "user")
+    safe_db = re.sub(r"[^A-Za-z0-9_.]", "_", database or "db")
+    return f"pool_{host}_{port}_{safe_user}_{safe_db}"
+
+
+def _get_pool(host: str, port: int, user: str, password: str, database: str):
+    """Return a process-wide pool, creating it on first use.
+
+    Pool creation is wrapped in _execute_with_retry so a transient
+    OperationalError/DatabaseError raised while add_connection() opens the
+    first socket (e.g. 2013 "reading initial communication packet") gets
+    retried with backoff instead of crashing the per-tx loop.
+    """
+    key = f"{host}:{port}:{user}@{database}"
+    pool = _POOL_REGISTRY.get(key)
+    if pool is not None:
+        return pool
+    with _POOL_LOCK:
+        pool = _POOL_REGISTRY.get(key)
+        if pool is not None:
+            return pool
+        logger.info(
+            "[mysql] Creating pool | host=%s | port=%s | db=%s | size=%d",
+            host, port, database, _POOL_SIZE,
+        )
+
+        def _create():
+            return pooling.MySQLConnectionPool(
+                pool_name=_safe_pool_name(host, port, user, database),
+                pool_size=_POOL_SIZE,
+                pool_reset_session=True,
+                host=host,
+                port=port,
+                user=user,
+                password=password,
+                database=database,
+                connection_timeout=10,
+            )
+
+        pool = _execute_with_retry(_create, label=f"pool-init|{database}")
+        _POOL_REGISTRY[key] = pool
+        return pool
+
+
+def _execute_with_retry(execute_fn, label: str):
+    """Run `execute_fn` with bounded retry on transient connection errors."""
+    delays = (0.0,) + _RETRY_BACKOFF_SECS  # first attempt has no delay
+    last_exc: Exception | None = None
+    for attempt, sleep_s in enumerate(delays, start=1):
+        if sleep_s:
+            time.sleep(sleep_s)
+        try:
+            return execute_fn()
+        except (OperationalError, InterfaceError) as exc:
+            errno = getattr(exc, "errno", None)
+            retryable = isinstance(exc, InterfaceError) or errno in _RETRYABLE_ERRNOS
+            if not retryable:
+                raise
+            last_exc = exc
+            logger.warning(
+                "[mysql] %s transient error (attempt %d/%d) | errno=%s | %s",
+                label, attempt, len(delays), errno, exc,
+            )
+    assert last_exc is not None  # unreachable: loop only exits via return/raise
+    raise last_exc
+
+
 def _query_mysql_one(
     query: str, params: tuple = (), database: str | None = None
 ) -> Dict | None:
@@ -431,40 +554,25 @@ def _query_mysql_one(
       - pg_service   → PG_SERVICE_DB_* credentials (172.16.46.174)
       - mutation_*   → Cluster 1 or Cluster 2 based on CLUSTER2_DIVISIONAL_DBS
     """
-    if database == settings.PG_SERVICE_DB_NAME:
-        host = settings.PG_SERVICE_DB_HOST
-        port = int(settings.PG_SERVICE_DB_PORT or 3306)
-        user = settings.PG_SERVICE_DB_USER
-        password = settings.PG_SERVICE_DB_PASSWORD
-    elif database == settings.COURT_FEE_DB_NAME:
-        host = settings.COURT_FEE_DB_HOST
-        port = int(settings.COURT_FEE_DB_PORT or 3306)
-        user = settings.COURT_FEE_DB_USER
-        password = settings.COURT_FEE_DB_PASSWORD
-    elif database and database.startswith("mutation_"):
-        host, port, user, password = _get_divisional_cluster_params(database)
-    else:
-        raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
+    host, port, user, password = _resolve_mysql_target(database)
+    pool = _get_pool(host, port, user, password, database)
 
-    logger.debug("[mysql] Connecting | host=%s | port=%s | db=%s", host, port, database)
+    def _run() -> Dict | None:
+        conn = pool.get_connection()
+        cursor = None
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(query, params)
+            return cursor.fetchone()
+        finally:
+            if cursor is not None:
+                cursor.close()
+            try:
+                conn.close()  # returns connection to pool
+            except Exception:
+                pass
 
-    conn = mysql.connector.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=database,
-        connection_timeout=10,
-    )
-    cursor = None
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute(query, params)
-        return cursor.fetchone()
-    finally:
-        if cursor is not None:
-            cursor.close()
-        conn.close()
+    return _execute_with_retry(_run, label=f"one|{database}")
 
 
 def _query_mysql_many(
@@ -476,42 +584,25 @@ def _query_mysql_many(
 
     Routing is identical to _query_mysql_one.
     """
-    if database == settings.PG_SERVICE_DB_NAME:
-        host = settings.PG_SERVICE_DB_HOST
-        port = int(settings.PG_SERVICE_DB_PORT or 3306)
-        user = settings.PG_SERVICE_DB_USER
-        password = settings.PG_SERVICE_DB_PASSWORD
-    elif database == settings.COURT_FEE_DB_NAME:
-        host = settings.COURT_FEE_DB_HOST
-        port = int(settings.COURT_FEE_DB_PORT or 3306)
-        user = settings.COURT_FEE_DB_USER
-        password = settings.COURT_FEE_DB_PASSWORD
-    elif database and database.startswith("mutation_"):
-        host, port, user, password = _get_divisional_cluster_params(database)
-    else:
-        raise ValueError(f"[mysql] Unknown database routing for: {database!r}")
+    host, port, user, password = _resolve_mysql_target(database)
+    pool = _get_pool(host, port, user, password, database)
 
-    logger.debug(
-        "[mysql] Connecting (many) | host=%s | port=%s | db=%s", host, port, database
-    )
+    def _run() -> List[Dict]:
+        conn = pool.get_connection()
+        cursor = None
+        try:
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(query, params)
+            return cursor.fetchall() or []
+        finally:
+            if cursor is not None:
+                cursor.close()
+            try:
+                conn.close()  # returns connection to pool
+            except Exception:
+                pass
 
-    conn = mysql.connector.connect(
-        host=host,
-        port=port,
-        user=user,
-        password=password,
-        database=database,
-        connection_timeout=10,
-    )
-    cursor = None
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute(query, params)
-        return cursor.fetchall() or []
-    finally:
-        if cursor is not None:
-            cursor.close()
-        conn.close()
+    return _execute_with_retry(_run, label=f"many|{database}")
 
 
 def _find_best_divisional_match(rows: List[Dict], pg_created_at) -> Dict | None:
@@ -1285,7 +1376,47 @@ async def _process_full_pipeline(
                 invoice_no,
             )
 
-            reconciliation = _reconcile_transaction(tx_id, invoice_no)
+            try:
+                reconciliation = _reconcile_transaction(tx_id, invoice_no)
+            except mysql.connector.errors.Error as db_exc:
+                # Any mysql.connector error (OperationalError, DatabaseError,
+                # InterfaceError, ProgrammingError, etc.) becomes a Hold so
+                # the rest of the email can still be processed. Without this
+                # wide catch, codes 2003 / 1045 / 1146 (raised as DatabaseError
+                # on mysql-connector-python 8.2.0) leak out and 500 the run.
+                logger.exception(
+                    "[full-pipeline] Reconciliation DB error | tx_id=%s | invoice_no=%s | %s",
+                    tx_id, invoice_no, db_exc,
+                )
+                reconciliation = ReconcileTransactionResponse(
+                    transaction_id=tx_id or None,
+                    mutation_invoice_no=invoice_no or "",
+                    status="Hold",
+                    reconciliation_source="db_error",
+                    message=(
+                        f"DB unreachable during reconciliation ({db_exc}). "
+                        "Requires manual review."
+                    ),
+                )
+            except Exception as unexpected_exc:
+                # Final safety net: even a non-DB bug (KeyError, TypeError from
+                # a new schema, etc.) during reconciliation becomes a Hold
+                # rather than crashing the whole 143-row pipeline.
+                logger.exception(
+                    "[full-pipeline] Unexpected reconciliation error | tx_id=%s | invoice_no=%s | %s",
+                    tx_id, invoice_no, unexpected_exc,
+                )
+                reconciliation = ReconcileTransactionResponse(
+                    transaction_id=tx_id or None,
+                    mutation_invoice_no=invoice_no or "",
+                    status="Hold",
+                    reconciliation_source="unexpected_error",
+                    message=(
+                        f"Unexpected error during reconciliation "
+                        f"({type(unexpected_exc).__name__}: {unexpected_exc}). "
+                        "Requires manual review."
+                    ),
+                )
             processed_transactions_count += 1
             # Use exact reconciliation status: Success / Hold / Failed / Duplicate
             feedback_label = reconciliation.status
