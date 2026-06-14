@@ -1069,6 +1069,12 @@ def _reconcile_transaction(
         application_id,
         divisional_db_name,
     )
+    # --- Extract pay_id from client_unique_id ---
+    pay_id = None
+    if cuid:
+        parts = cuid.split("#")
+        if len(parts) >= 4:
+            pay_id = parts[3]
     # ── Step 3 (court fee variant): mutationpublic_ext.court_fee_details ──────────
     # If the amount is exactly 20 TK, this is a court fee payment. Per the process
     # document, the authoritative source for court fees is the mutationpublic_ext
@@ -1130,35 +1136,27 @@ def _reconcile_transaction(
             source="mutationpublic_ext.court_fee_details",
             trail_steps=trail,
         )
-
-    # ── Step 3: Divisional DB payments ───────────────────────────────
-    # Fetch ALL rows for this application_id (no LIMIT), then pick the row
-    # whose request_date is closest to pg_payments.created_at.  This prevents
-    # the previous LIMIT 1 bug that silently matched the wrong (oldest) row.
+# ── Step 3: Divisional DB payments ───────────────────────────────
     divisional_rows: List[Dict] = []
     divisional_payment: Dict | None = None
 
-    if application_id:
+    if pay_id:
         logger.info(
-            "[reconcile-transaction] Step 3 | divisional check | db=%s | application_id=%s",
+            "[reconcile-transaction] Step 3 | divisional check | db=%s | pay_id=%s",
             divisional_db_name,
-            application_id,
+            pay_id,
         )
         divisional_rows = _query_mysql_many(
             """
-            SELECT application_id, transaction_id, amount, request_date, status
+            SELECT id, application_id, transaction_id, amount, request_date, status
             FROM payments
-            WHERE application_id = %s
+            WHERE id = %s
             ORDER BY request_date ASC
             """,
-            (application_id,),
+            (pay_id,),
             database=divisional_db_name,
         )
-        # Per PDF Step 3: verify that the exact transaction_id exists in the divisional DB.
-        # PDF quote (translated): "Confirm whether the transaction was successful on that date
-        # with that transaction ID and that payment ID."
-        # A row carrying a different transaction_id is not a valid match — the PDF explicitly
-        # states that a transaction successful under a different transaction ID is Failed.
+        
         pg_txn_id = pg_payment.get("transaction_id", "")
         divisional_payment = next(
             (
@@ -1168,44 +1166,16 @@ def _reconcile_transaction(
             ),
             None,
         )
-        logger.info(
-            "[reconcile-transaction] Step 3 result | rows_found=%s | txn_id_matched=%s | matched_row=%s",
-            len(divisional_rows),
-            divisional_payment is not None,
-            divisional_payment,
-        )
     else:
         logger.info(
-            "[reconcile-transaction] Step 3 skipped | no application_id in client_unique_id"
+            "[reconcile-transaction] Step 3 skipped | no pay_id in client_unique_id"
         )
 
     if not divisional_payment:
         if divisional_rows:
-            # Divisional records exist for this application but none carries the expected
-            # transaction_id. Per PDF Step 3 this is normally Failed. However, Case 2
-            # applies a softer rule: if this client_unique_id has only ONE payment attempt
-            # in pg_payments AND that attempt is a Success, the mismatch is most likely a
-            # server/API sync glitch (the transaction_id never propagated to the divisional
-            # DB). In that case we hold for manual review instead of marking Failed.
-            logger.info(
-                "[reconcile-transaction] Case 2 check | client_unique_id=%s | attempt_count=%s",
-                cuid,
-                pg_attempt_count,
-            )
-
+            # Case 2: Sync glitch logic (One attempt, but txn mismatch)
             if pg_attempt_count == 1 and pg_has_success_status:
-
-                # Case 2: Single attempt, PG Success, divisional transaction_id mismatch.
-                # Very likely a sync glitch — hold for manual review instead of failing.
-                trail.append(
-                    f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
-                    f"for application_id={application_id}, but transaction_id "
-                    f"{pg_payment.get('transaction_id')!r} did not match any divisional record. "
-                    f"However, pg_payments shows only 1 payment attempt for this application "
-                    f"(client_unique_id={cuid!r}) and it is a Success. "
-                    "This is likely a server/API sync issue where the transaction_id was not "
-                    "propagated to the divisional DB. Requires manual review ."
-                )
+                trail[-1] += " However, pg_payments shows only 1 payment attempt for this application and it is a Success."
                 return _build_response(
                     status="Hold",
                     source="divisional_db.payments",
@@ -1213,26 +1183,27 @@ def _reconcile_transaction(
                     manual_review=True,
                 )
 
-            # Multiple attempts or PG status not confirmed — strict rule applies: Failed.
+            # Transaction ID mismatch failure (আপনার চাওয়া নতুন মেসেজ)
+            fetched_status = divisional_rows[0].get("status")
+
             trail.append(
                 f"Found {len(divisional_rows)} record(s) in {divisional_db_name}.payments "
-                f"for application_id={application_id}, but none matched "
-                f"transaction_id={pg_payment.get('transaction_id')!r} "
-                "transaction ID mismatch -> Status Failed"
+                f"for divisional payment table _id={pay_id}, but none matched "
+                f"transaction_id='{pg_payment.get('transaction_id')}' & status = {fetched_status}"
             )
             return _build_response(
                 status="Failed",
                 source="divisional_db.payments",
                 trail_steps=trail,
             )
-        elif application_id:
+        elif pay_id:
             trail.append(
-                f"Not found in {divisional_db_name}.payments (application_id={application_id}) — "
+                f"Not found in {divisional_db_name}.payments (id={pay_id}) — "
                 "possible data sync issue"
             )
         else:
             trail.append(
-                "Divisional DB check skipped — application_id missing from client_unique_id"
+                "Divisional DB check skipped — pay_id missing from client_unique_id"
             )
         return _build_response(
             status="Hold",
@@ -1242,75 +1213,25 @@ def _reconcile_transaction(
         )
 
     divisional_status = divisional_payment.get("status")
-    amount_ok = _amount_matches(
-        pg_payment.get("amount"), divisional_payment.get("amount")
-    )
-    date_ok = _date_matches(
-        pg_payment.get("created_at"), divisional_payment.get("request_date")
-    )
 
-    logger.info(
-        "[reconcile-transaction] Step 3 verification | amount_ok=%s | date_ok=%s | divisional_status=%s",
-        bool(amount_ok),
-        bool(date_ok),
-        divisional_status,
-    )
-
-    DIV_STATUS = {1: "Success", 3: "Cancelled", -1: "In Progress", 0: "Pending"}
-    div_label = DIV_STATUS.get(divisional_status, f"Status={divisional_status}")
-
-    # Document Case 1 & 2: pg_payments status=1 but divisional status is -1 or 3
-    # → Cannot auto-resolve; requires manual site verification (Hold).
-    if pg_has_success_status and divisional_status in (-1, 3):
+    # Final check: Transaction ID matched, now checking if status == 1
+    if divisional_status == 1:
         trail.append(
-            f"Found in {divisional_db_name}.payments "
-            f"(matched transaction row: request_date={divisional_payment.get('request_date')}, "
-            f"tx_id={divisional_payment.get('transaction_id')!r}) "
-            f"but Divisional Status is '{div_label}' — "
-            "pg_service shows success but divisional record not finalised"
-        )
-        return _build_response(
-            status="Hold",
-            source="divisional_db.payments",
-            trail_steps=trail,
-            manual_review=True,
-        )
-
-    # Full match → Success (amount, date, status, and transaction_id all correct)
-    if divisional_status == 1 and amount_ok and date_ok:
-        trail.append(
-            f"Found in {divisional_db_name}.payments (Amount OK, Date OK, Transaction ID OK, Status: {div_label})"
+            f"Found in {divisional_db_name}.payments (Transaction ID OK, Status: 1) — Success"
         )
         return _build_response(
             status="Success", source="divisional_db.payments", trail_steps=trail
         )
-
-    # Mismatch → Hold (document: automated resolution not applicable)
-    mismatches = []
-    if not amount_ok:
-        mismatches.append(
-            f"Amount mismatch (pg: {pg_payment.get('amount')}, "
-            f"divisional best-match: {divisional_payment.get('amount')})"
+    else:
+        trail.append(
+            f"Found in {divisional_db_name}.payments (Transaction ID OK) "
+            f"but Status is {divisional_status} (expected 1) — Failed"
         )
-    if not date_ok:
-        mismatches.append(
-            f"Date mismatch (pg: {pg_payment.get('created_at')}, "
-            f"divisional best-match: {divisional_payment.get('request_date')})"
+        return _build_response(
+            status="Failed",
+            source="divisional_db.payments",
+            trail_steps=trail,
         )
-    if divisional_status != 1:
-        mismatches.append(f"Divisional Status is '{div_label}' (expected Success)")
-
-    trail.append(
-        f"Found in {divisional_db_name}.payments (matched transaction row) but verification failed — "
-        + ", ".join(mismatches)
-    )
-    return _build_response(
-        status="Hold",
-        source="divisional_db.payments",
-        trail_steps=trail,
-        manual_review=True,
-    )
-
 
 async def _process_full_pipeline(
     recipient_email: str, limit: int
