@@ -145,8 +145,8 @@ def auto_full_pipeline_task(self, limit: int = None):
     import asyncio
     from app.utils.config import get_settings as _get_settings
 
-    # Late import to avoid circular dependency (routes imports tasks at module level)
-    from app.api.routes import _process_full_pipeline
+    # Late import to avoid circular dependency
+    from app.services.pipeline_service import process_full_pipeline as _process_full_pipeline
 
     _settings = _get_settings()
     effective_limit = limit if limit is not None else _settings.PIPELINE_EMAIL_LIMIT

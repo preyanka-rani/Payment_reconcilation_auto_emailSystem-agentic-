@@ -31,21 +31,34 @@ def test_full_pipeline_endpoint_processes_unread_email_and_sends_feedback(monkey
         def mark_as_read(self, msg_id):
             self.marked.append(msg_id)
 
+        def delete_attachments(self, paths):
+            pass
+
     class FakeEmailSendService:
         def __init__(self, *args, **kwargs):
             self.sent = []
 
+        async def send_mirrored_reply(
+            self, recipient_email, subject, raw_rows, feedbacks,
+            remarks=None, gateway="", in_reply_to="", references="",
+            cc_emails=None,
+        ):
+            self.sent.append({
+                "recipient_email": recipient_email,
+                "subject": subject,
+                "raw_rows": raw_rows,
+                "feedbacks": feedbacks,
+            })
+            return True
+
         async def send_feedback_email(
             self, recipient_email, subject, feedback_data, html_body=None
         ):
-            self.sent.append(
-                {
-                    "recipient_email": recipient_email,
-                    "subject": subject,
-                    "feedback_data": feedback_data,
-                    "html_body": html_body,
-                }
-            )
+            self.sent.append({
+                "recipient_email": recipient_email,
+                "subject": subject,
+                "feedback_data": feedback_data,
+            })
             return True
 
     def fake_reconcile_transaction(transaction_id: str, mutation_invoice_no: str):
@@ -57,9 +70,9 @@ def test_full_pipeline_endpoint_processes_unread_email_and_sends_feedback(monkey
             message="Transaction found and verified successfully in challan table.",
         )
 
-    monkeypatch.setattr(routes, "EmailIngestService", FakeIngestService)
-    monkeypatch.setattr(routes, "EmailSendService", FakeEmailSendService)
-    monkeypatch.setattr(routes, "_reconcile_transaction", fake_reconcile_transaction)
+    monkeypatch.setattr("app.services.pipeline_service.EmailIngestService", FakeIngestService)
+    monkeypatch.setattr("app.services.pipeline_service.EmailSendService", FakeEmailSendService)
+    monkeypatch.setattr("app.services.pipeline_service.reconcile_transaction", fake_reconcile_transaction)
 
     response = asyncio.run(
         routes.full_pipeline_endpoint(
